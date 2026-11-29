@@ -1,3 +1,10 @@
+# [2.6.0](https://github.com/dee-wan-cms/cache/compare/v2.5.0...v2.6.0) (2026-11-29)
+
+
+### Features
+
+* enhance caching mechanisms and improve read policies ([4142598](https://github.com/dee-wan-cms/cache/commit/41425988e263cf771dfcbe631bdc10311d571794))
+
 # [2.5.0](https://github.com/dee-wan-cms/cache/compare/v2.4.0...v2.5.0) (2026-11-27)
 
 
