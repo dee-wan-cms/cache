@@ -54,3 +54,37 @@ it('fences raw mutations and preserves unrelated writes on real D1 and a real co
     expect(await response.json()).toMatchObject({ before:'hit', afterHeartbeat:'hit', afterMixed:'miss', afterSession:'miss', afterCte:'miss', afterForeign:'miss', afterUnknown:'miss', rejected:true, rolledBack:true, final:{ name:'session' }, freshRaw:{ name:'external' }, readonly:{ name:'safe' } });
   } finally { await worker.dispose(); }
 });
+
+it('runs a scoped session facade against native D1 statements', async () => {
+  const sessionSource = `
+import { wrapD1ReadSessionHandler } from './session';
+const options = { bindingNames:['DB'], bindingPrefixes:['SITE_'], databaseIdsEnv:'IDS', primaryBindings:['DB'] };
+const handle = wrapD1ReadSessionHandler(async (_request, env) => {
+  const first = await env.DB.prepare('SELECT name FROM catalogue WHERE id = ?').bind('1').first();
+  const explicit = await env.DB.withSession('first-primary').prepare('SELECT name FROM catalogue WHERE id = ?').bind('1').all();
+  return Response.json({ first, rows:explicit.results });
+}, options);
+export default { fetch:handle };`;
+  const bundle = await build({
+    stdin: { contents:sessionSource, resolveDir:resolve(__dirname, '../../src/d1'), loader:'ts' },
+    bundle:true, format:'esm', platform:'neutral', target:'es2022',
+    external:['cloudflare:workers', 'node:async_hooks'], write:false,
+  });
+  const output = bundle.outputFiles[0];
+  if (!output) throw Error('bundle missing');
+  const worker = new Miniflare({
+    modules:true, script:output.text, compatibilityDate:'2026-01-01',
+    compatibilityFlags:['nodejs_compat'], d1Databases:['DB'],
+    bindings:{ IDS:JSON.stringify({ DB:'00000000-0000-0000-0000-000000000001' }) },
+  });
+  try {
+    const db = await worker.getD1Database('DB');
+    await db.batch([
+      db.prepare('CREATE TABLE catalogue (id TEXT PRIMARY KEY, name TEXT)'),
+      db.prepare("INSERT INTO catalogue VALUES ('1','native')"),
+    ]);
+    const response = await worker.dispatchFetch('http://cache.test/');
+    expect(response.status, await response.clone().text()).toBe(200);
+    expect(await response.json()).toEqual({ first:{ name:'native' }, rows:[{ name:'native' }] });
+  } finally { await worker.dispose(); }
+});

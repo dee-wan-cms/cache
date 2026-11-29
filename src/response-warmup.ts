@@ -26,6 +26,48 @@ type WarmJob = { url: string; scope: string | null; override: boolean; priority:
 const catalog = createRegionalCache(86_400_000, 128_000);
 const validScope = (value: string | null | undefined): value is string => !!value && value.length <= 256 && ![...value].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
 
+type WarmupConfiguration = Pick<ReadResponseWarmupOptions, 'scopeHeader' | 'seeds' | 'catalogScope' | 'discoveryPriority' | 'discoverScopeFrom' | 'discover' | 'portable'>;
+type WarmupLimits = { maxTargets: number; maxEntries: number; concurrency: number; cooldown: number; duration: number; ttl: number };
+const warmupLimits = (options: ReadResponseWarmupOptions): WarmupLimits => ({
+  maxTargets:options.maxTargets ?? 48, maxEntries:options.maxEntries ?? 32, concurrency:options.concurrency ?? 4,
+  cooldown:options.cooldownMs ?? 30_000, duration:options.maxMilliseconds ?? 25_000, ttl:options.catalogTtlMs ?? 86_400_000,
+});
+const validTarget = (target: ReadResponseWarmupTarget) => typeof target === 'string' || (!!target && typeof target === 'object' && typeof target.url === 'string' && (target.scope === null || validScope(target.scope)));
+const validDiscovery = ({ catalogScope, discoveryPriority, discoverScopeFrom, discover, portable }: WarmupConfiguration, credentialGroup?: string) =>
+  (catalogScope === undefined || catalogScope === 'credential') && (discoveryPriority === undefined || discoveryPriority === 'next') &&
+  (catalogScope !== 'credential' || !!credentialGroup) &&
+  (discoverScopeFrom === undefined || (typeof discoverScopeFrom === 'string' && typeof discover === 'function')) &&
+  (discover === undefined || typeof discover === 'function') && (portable === undefined || typeof portable === 'function');
+const validLimits = ({ maxTargets, maxEntries, concurrency, cooldown, duration, ttl }: WarmupLimits) =>
+  [maxTargets, maxEntries, concurrency, cooldown, duration, ttl].every(Number.isSafeInteger) &&
+  maxTargets >= 1 && maxTargets <= 256 && maxEntries >= 1 && maxEntries <= 128 && concurrency >= 1 && concurrency <= 16 &&
+  cooldown >= 0 && cooldown <= 86_400_000 && duration >= 1 && duration <= 30_000 && ttl >= 1 && ttl <= 86_400_000;
+function validOptions(options: WarmupConfiguration, limits: WarmupLimits, credentialGroup?: string) {
+  const { scopeHeader, seeds } = options;
+  return typeof scopeHeader === 'string' && /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(scopeHeader) &&
+    Array.isArray(seeds) && seeds.length <= 256 && seeds.every(validTarget) && validDiscovery(options, credentialGroup) && validLimits(limits);
+}
+function warmHeaders(request: Request, target: WarmJob, scopeHeader: string, freshnessHeader?: string) {
+  const headers = new Headers(request.headers);
+  for (const name of ['cache-control', 'pragma', 'range', 'if-match', 'if-unmodified-since', 'if-range', 'if-none-match', 'if-modified-since']) headers.delete(name);
+  if (freshnessHeader) headers.delete(freshnessHeader);
+  if (target.override) { if (target.scope === null) headers.delete(scopeHeader); else headers.set(scopeHeader, target.scope); }
+  return headers;
+}
+function retainCompletion(context: unknown, completion: Promise<void>) {
+  try {
+    const wait = context && typeof context === 'object' ? Reflect.get(context, 'waitUntil') : undefined;
+    if (typeof wait === 'function') Reflect.apply(wait, context, [completion]);
+  } catch { /* Source cleanup remains best effort when the host declines it. */ }
+}
+function rankEntries(entries: Entry[], credential: boolean) {
+  if (credential) {
+    const totals = new Map<string | null, number>();
+    for (const item of entries) totals.set(item.scope ?? null, (totals.get(item.scope ?? null) ?? 0) + item.count);
+    entries.sort((a, b) => (totals.get(b.scope ?? null) ?? 0) - (totals.get(a.scope ?? null) ?? 0) || b.count - a.count || b.time - a.time);
+  } else entries.sort((a, b) => b.count - a.count || b.time - a.time);
+}
+
 export function createResponseWarmup<Env, Context>(run: (request: Request, env: Env, context: Context) => Promise<Response>, canRun: () => boolean = () => true) {
   let generation = 0;
   const internal = new WeakMap<Request, { generation: number; isCurrent?: () => boolean }>();
@@ -52,23 +94,29 @@ export function createResponseWarmup<Env, Context>(run: (request: Request, env: 
   };
   const isInternal = (request: Request) => internal.has(request);
   const verify = (request: Request) => { if (allowed(request)) verified.add(request); };
+  const admitGroup = (group: string, end: number) => {
+    const prior = active.get(group);
+    const cooling = prior !== undefined && prior.until > Date.now();
+    const marker = { until: end };
+    if (!cooling) active.set(group, marker);
+    if (active.size > 1024) for (const [key, value] of active) { if (value.until <= Date.now()) active.delete(key); }
+    if (active.size > 1024 && !cooling) { active.delete(group); return null; }
+    return { cooling, marker };
+  };
   async function start(options: ReadResponseWarmupOptions | undefined, request: Request, response: Response, identity: unknown[], group: string, eligible: (url: URL) => boolean, env: Env, context: Context, freshnessHeader?: string, credentialGroup?: string) {
     try {
     if (!options || isInternal(request)) return;
     const { scopeHeader, seeds, discover, portable, discoverScopeFrom, isCurrent, catalogScope, discoveryPriority } = options;
     if (isCurrent !== undefined && typeof isCurrent !== 'function') return;
     if (!currentValue(isCurrent)) return;
-    const maxTargets = options.maxTargets ?? 48, maxEntries = options.maxEntries ?? 32, concurrency = options.concurrency ?? 4;
-    const cooldown = options.cooldownMs ?? 30_000, duration = options.maxMilliseconds ?? 25_000, ttl = options.catalogTtlMs ?? 86_400_000;
-    if (typeof scopeHeader !== 'string' || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(scopeHeader) || !Array.isArray(seeds) || seeds.length > 256 || !seeds.every((v) => typeof v === 'string' || (!!v && typeof v === 'object' && typeof v.url === 'string' && (v.scope === null || validScope(v.scope)))) || (catalogScope !== undefined && catalogScope !== 'credential') || (discoveryPriority !== undefined && discoveryPriority !== 'next') || (catalogScope === 'credential' && !credentialGroup) || (discoverScopeFrom !== undefined && (typeof discoverScopeFrom !== 'string' || typeof discover !== 'function')) || (discover !== undefined && typeof discover !== 'function') || (portable !== undefined && typeof portable !== 'function') || ![maxTargets, maxEntries, concurrency, cooldown, duration, ttl].every(Number.isSafeInteger) || maxTargets < 1 || maxTargets > 256 || maxEntries < 1 || maxEntries > 128 || concurrency < 1 || concurrency > 16 || cooldown < 0 || cooldown > 86_400_000 || duration < 1 || duration > 30_000 || ttl < 1 || ttl > 86_400_000) return;
+    const limits = warmupLimits(options);
+    const { maxTargets, maxEntries, concurrency, cooldown, duration, ttl } = limits;
+    if (!validOptions({ scopeHeader, seeds, catalogScope, discoveryPriority, discoverScopeFrom, discover, portable }, limits, credentialGroup)) return;
     const current = generation, end = Date.now() + duration;
     const stillCurrent = () => current === generation && currentValue(isCurrent);
-    const prior = active.get(group);
-    const cooling = prior !== undefined && prior.until > Date.now();
-    const marker = { until: end };
-    if (!cooling) active.set(group, marker);
-    if (active.size > 1024) for (const [key, value] of active) { if (value.until <= Date.now()) active.delete(key); }
-    if (active.size > 1024 && !cooling) { active.delete(group); return; }
+    const admitted = admitGroup(group, end);
+    if (!admitted) return;
+    const { cooling, marker } = admitted;
     const base = new URL(request.url);
     let scope = request.headers.get(scopeHeader);
     if (!validScope(scope)) scope = null;
@@ -89,39 +137,51 @@ export function createResponseWarmup<Env, Context>(run: (request: Request, env: 
       if (!cooling && active.get(group) === marker) active.delete(group);
       return;
     }
-    const enqueue = (target: ReadResponseWarmupTarget, priority = 2, batch?: { index: number }) => {
-      if (typeof target !== 'string' && (!target || typeof target !== 'object' || typeof target.url !== 'string' || !(target.scope === null || validScope(target.scope)))) return;
-      const explicit = typeof target !== 'string';
-      const url = urlFor(explicit ? target.url : target);
-      const targetScope = explicit ? target.scope : scope;
-      const key = url && jobKey(url.href, targetScope);
-      if (!url || !key || key === completedBootstrap) return;
-      if (seen.has(key)) {
-        const existing = queue.findIndex((job) => job.url === url.href && job.scope === targetScope);
-        const queued = existing >= 0 ? queue[existing] : undefined;
-        if (queued && queued.priority > priority) {
-          queue.splice(existing, 1); queued.priority = priority;
-          const index = batch?.index ?? queue.findIndex((item) => item.priority > priority);
-          if (index === -1) queue.push(queued); else queue.splice(index, 0, queued);
-          if (batch) batch.index++;
-        }
-        return;
+    const insert = (job: WarmJob, priority: number, batch?: { index: number }) => {
+      const index = batch?.index ?? queue.findIndex((item) => item.priority > priority);
+      if (index === -1) queue.push(job); else queue.splice(index, 0, job);
+      if (batch) batch.index++;
+    };
+    const promote = (url: URL, targetScope: string | null, priority: number, batch?: { index: number }) => {
+      const existing = queue.findIndex((job) => job.url === url.href && job.scope === targetScope);
+      const queued = existing >= 0 ? queue[existing] : undefined;
+      if (queued && queued.priority > priority) {
+        queue.splice(existing, 1); queued.priority = priority;
+        insert(queued, priority, batch);
       }
+    };
+    const reserveTarget = (priority: number, batch?: { index: number }) => {
       if (seen.size > maxTargets && priority < 2) {
         let index = queue.length - 1;
         while (index >= 0 && (queue[index]?.priority ?? -1) < 2) index--;
         if (index >= (batch?.index ?? 0)) { const removed = queue.splice(index, 1)[0]; if (removed) seen.delete(jobKey(removed.url, removed.scope)); }
       }
-      if (seen.size > maxTargets) return;
+      return seen.size <= maxTargets;
+    };
+    const enqueue = (target: ReadResponseWarmupTarget, priority = 2, batch?: { index: number }) => {
+      if (!validTarget(target)) return;
+      const explicit = typeof target !== 'string';
+      const url = urlFor(explicit ? target.url : target);
+      const targetScope = explicit ? target.scope : scope;
+      const key = url && jobKey(url.href, targetScope);
+      if (!url || !key || key === completedBootstrap) return;
+      if (seen.has(key)) { promote(url, targetScope, priority, batch); return; }
+      if (!reserveTarget(priority, batch)) return;
       seen.add(key);
       const job = { url:url.href, scope:targetScope, override:explicit || (!request.headers.has(scopeHeader) && targetScope !== null), priority };
-      const index = batch?.index ?? queue.findIndex((item) => item.priority > priority);
-      if (index === -1) queue.push(job); else queue.splice(index, 0, job);
-      if (batch) batch.index++;
+      insert(job, priority, batch);
     };
     const keyFor = async (value: string | null) => catalog.regionalKey(ttl, catalogScope === 'credential' ? ['response-warmup-credential-v1', identity, credentialGroup] : ['response-warmup-v1', identity, value]);
     let loadedScope: string | null | undefined;
     const popularScopes: string[] = [];
+    const loadEntry = (entry: Entry) => {
+      if (!entry || typeof entry !== 'object' || typeof entry.url !== 'string' || typeof entry.time !== 'number' || Date.now() - entry.time >= ttl) return;
+      if (catalogScope !== 'credential') { enqueue(entry.url, 0); return; }
+      if (entry.scope === null || validScope(entry.scope)) {
+        if (validScope(entry.scope) && !popularScopes.includes(entry.scope) && urlFor(entry.url)) popularScopes.push(entry.scope);
+        enqueue({ url:entry.url, scope:entry.scope }, 0);
+      }
+    };
     const load = async () => {
       if (catalogScope !== 'credential' && !scope) return;
       const lookup = catalogScope === 'credential' ? null : scope;
@@ -130,63 +190,98 @@ export function createResponseWarmup<Env, Context>(run: (request: Request, env: 
       const key = await keyFor(lookup);
       const result = await catalog.regionalRead(key, ttl);
       if (!Array.isArray(result?.value)) return;
-      for (const entry of result.value) {
-        if (!entry || typeof entry !== 'object' || typeof entry.url !== 'string' || typeof entry.time !== 'number' || Date.now() - entry.time >= ttl) continue;
-        if (catalogScope === 'credential') {
-          if (entry.scope === null || validScope(entry.scope)) {
-            if (validScope(entry.scope) && !popularScopes.includes(entry.scope) && urlFor(entry.url)) popularScopes.push(entry.scope);
-            enqueue({ url:entry.url, scope:entry.scope }, 0);
-          }
-        } else enqueue(entry.url, 0);
-      }
+      for (const entry of result.value) loadEntry(entry);
+    };
+    const catalogEntries = (value: unknown): Entry[] => {
+      if (!Array.isArray(value)) return [];
+      return value.filter((entry): entry is Entry => !!entry && typeof entry.url === 'string' && typeof entry.count === 'number' && Number.isFinite(entry.count) && typeof entry.time === 'number' && Date.now() - entry.time < ttl && !!urlFor(entry.url) && (catalogScope !== 'credential' || entry.scope === null || validScope(entry.scope))).slice(0, maxEntries);
     };
     const record = async (url: URL) => {
       const effectiveScope = rootScope ?? scope;
       if ((catalogScope !== 'credential' && !effectiveScope) || !urlFor(url.href) || !portable?.(url)) return;
       const key = await keyFor(effectiveScope), result = await catalog.regionalRead(key, ttl);
-      const entries: Entry[] = Array.isArray(result?.value) ? result.value.filter((v): v is Entry => !!v && typeof v.url === 'string' && typeof v.count === 'number' && Number.isFinite(v.count) && typeof v.time === 'number' && Date.now() - v.time < ttl && !!urlFor(v.url) && (catalogScope !== 'credential' || v.scope === null || validScope(v.scope))).slice(0, maxEntries) : [];
+      const entries = catalogEntries(result?.value);
       const existing = entries.find((item) => item.url === url.href && (catalogScope !== 'credential' || item.scope === effectiveScope));
       if (existing) { existing.count = Math.min(existing.count + 1, 1_000_000); existing.time = Date.now(); }
       else entries.push({ url:url.href, count:1, time:Date.now(), ...(catalogScope === 'credential' ? { scope:effectiveScope } : {}) });
-      if (catalogScope === 'credential') {
-        const totals = new Map<string | null, number>();
-        for (const item of entries) totals.set(item.scope ?? null, (totals.get(item.scope ?? null) ?? 0) + item.count);
-        entries.sort((a, b) => (totals.get(b.scope ?? null) ?? 0) - (totals.get(a.scope ?? null) ?? 0) || b.count - a.count || b.time - a.time);
-      } else entries.sort((a, b) => b.count - a.count || b.time - a.time);
+      rankEntries(entries, catalogScope === 'credential');
       if (stillCurrent()) await catalog.regionalWrite(key, ttl, Date.now(), entries.slice(0, maxEntries));
     };
-    const inspect = async (url: URL, value: Response, deferred?: ReadResponseWarmupTarget[], preload = false, sourceScope = rootScope) => {
+    const readDiscovery = async (value: Response) => {
       let body: unknown;
       try {
-        if (!discover) return;
+        if (!discover) return { ready:false } as const;
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           body = await Promise.race([value.json(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error('warmup deadline')), Math.max(0, end - Date.now())); })]);
         } finally {
           if (timer !== undefined) clearTimeout(timer);
         }
-        if (Date.now() >= end || !stillCurrent()) return;
-      } catch { return; }
+        if (Date.now() >= end || !stillCurrent()) return { ready:false } as const;
+      } catch { return { ready:false } as const; }
       finally { void value.body?.cancel().catch(() => undefined); }
+      return { ready:true, body } as const;
+    };
+    const acceptTargets = (targets: readonly ReadResponseWarmupTarget[], deferred?: ReadResponseWarmupTarget[]) => {
+      const batch = !deferred && discoveryPriority === 'next'
+        ? { index: queue.findIndex((job) => job.priority > 1) }
+        : undefined;
+      if (batch && batch.index === -1) batch.index = queue.length;
+      for (const target of targets.slice(0, maxTargets)) {
+        if (!validTarget(target)) continue;
+        if (deferred) deferred.push(target);
+        else enqueue(target, discoveryPriority === 'next' ? 1 : 2, batch);
+      }
+    };
+    const adoptScope = (found: { scope?: string }, url: URL, sourceScope: string | null) => {
+      if (request.headers.has(scopeHeader) || scope || !validScope(found.scope)) return false;
+      scope = found.scope;
+      if (bootstrap?.href === url.href) completedBootstrap = jobKey(url.href, sourceScope);
+      return true;
+    };
+    const inspect = async (url: URL, value: Response, deferred?: ReadResponseWarmupTarget[], preload = false, sourceScope = rootScope) => {
+      const parsed = await readDiscovery(value);
+      if (!parsed.ready) return;
+      const body = parsed.body;
       if (preload) await load();
       if (!discover || Date.now() >= end || !stillCurrent()) return;
       let found: { scope?: string; targets: readonly ReadResponseWarmupTarget[] };
       try { found = discover(url, body, { scope:rootScope ?? scope, popularScopes:[...popularScopes] }); }
       catch { return; }
       if (!found || !Array.isArray(found.targets)) return;
-      if (!request.headers.has(scopeHeader) && !scope && validScope(found.scope)) {
-        scope = found.scope;
-        if (bootstrap?.href === url.href) completedBootstrap = jobKey(url.href, sourceScope);
-        if (!deferred) await load();
-      }
-      const batch = !deferred && discoveryPriority === 'next'
-        ? { index: queue.findIndex((job) => job.priority > 1) }
-        : undefined;
-      if (batch && batch.index === -1) batch.index = queue.length;
-      for (const target of found.targets.slice(0, maxTargets)) {
-        if (typeof target !== 'string' && (!target || typeof target !== 'object' || typeof target.url !== 'string' || !(target.scope === null || validScope(target.scope)))) continue;
-        if (deferred) deferred.push(target);
-        else enqueue(target, discoveryPriority === 'next' ? 1 : 2, batch);
+      if (adoptScope(found, url, sourceScope) && !deferred) await load();
+      acceptTargets(found.targets, deferred);
+    };
+    const consumeResult = async (warm: Request, result: Response, target: WarmJob) => {
+      if (verified.has(warm) && result.status === 200 && stillCurrent() && Date.now() < end) await inspect(new URL(target.url), result, undefined, false, target.scope);
+      void result.body?.cancel().catch(() => undefined);
+    };
+    const dispatchOne = async (target: WarmJob, pendingKey: string, releaseSlot: () => void) => {
+      let controller: AbortController | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let started = false;
+      try {
+        const headers = warmHeaders(request, target, scopeHeader, freshnessHeader);
+        controller = new AbortController();
+        const abort = controller;
+        const watch = () => {
+          if (!stillCurrent() || Date.now() >= end) { abort.abort(); return; }
+          timer = setTimeout(watch, Math.min(25, Math.max(0, end - Date.now())));
+        };
+        timer = setTimeout(watch, Math.min(25, Math.max(0, end - Date.now())));
+        const warm = new Request(target.url, { method:'GET', headers, redirect:'manual', signal:abort.signal });
+        internal.set(warm, { generation:current, isCurrent });
+        const task = Promise.resolve().then(() => run(warm, env, context));
+        started = true;
+        const completion = task.then((response) => { if (abort.signal.aborted) void response.body?.cancel().catch(() => undefined); pending.delete(pendingKey); releaseSlot(); }, () => { pending.delete(pendingKey); releaseSlot(); });
+        retainCompletion(context, completion);
+        const result = await Promise.race([task, new Promise<never>((_, reject) => abort.signal.addEventListener('abort', () => reject(Error('warmup deadline')), { once:true }))]);
+        await consumeResult(warm, result, target);
+      } catch { /* Background warming is best effort. */ }
+      finally {
+        if (controller?.signal.aborted) abandoned = true;
+        if (timer !== undefined) clearTimeout(timer);
+        if (!started) { pending.delete(pendingKey); releaseSlot(); }
       }
     };
     const runOne = async (target: WarmJob) => {
@@ -206,75 +301,50 @@ export function createResponseWarmup<Env, Context>(run: (request: Request, env: 
       const releaseSlot = release;
       if (pending.has(pendingKey)) { releaseSlot(); return; }
       pending.add(pendingKey);
-      let controller: AbortController | undefined;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let started = false;
-      try {
-        const headers = new Headers(request.headers);
-        for (const name of ['cache-control', 'pragma', 'range', 'if-match', 'if-unmodified-since', 'if-range', 'if-none-match', 'if-modified-since']) headers.delete(name);
-        if (freshnessHeader) headers.delete(freshnessHeader);
-        if (target.override) { if (target.scope === null) headers.delete(scopeHeader); else headers.set(scopeHeader, target.scope); }
-        controller = new AbortController();
-        const abort = controller;
-        const watch = () => {
-          if (!stillCurrent() || Date.now() >= end) { abort.abort(); return; }
-          timer = setTimeout(watch, Math.min(25, Math.max(0, end - Date.now())));
-        };
-        timer = setTimeout(watch, Math.min(25, Math.max(0, end - Date.now())));
-        const warm = new Request(target.url, { method:'GET', headers, redirect:'manual', signal:abort.signal });
-        internal.set(warm, { generation:current, isCurrent });
-        const task = Promise.resolve().then(() => run(warm, env, context));
-        started = true;
-        const completion = task.then((response) => { if (abort.signal.aborted) void response.body?.cancel().catch(() => undefined); pending.delete(pendingKey); releaseSlot(); }, () => { pending.delete(pendingKey); releaseSlot(); });
-        try {
-          const wait = context && typeof context === 'object' ? Reflect.get(context, 'waitUntil') : undefined;
-          if (typeof wait === 'function') Reflect.apply(wait, context, [completion]);
-        } catch { /* Source cleanup remains best effort when the host declines it. */ }
-        const result = await Promise.race([task, new Promise<never>((_, reject) => abort.signal.addEventListener('abort', () => reject(Error('warmup deadline')), { once:true }))]);
-        if (verified.has(warm) && result.status === 200 && stillCurrent() && Date.now() < end) await inspect(new URL(target.url), result, undefined, false, target.scope);
-        void result.body?.cancel().catch(() => undefined);
-      } catch { /* Background warming is best effort. */ }
-      finally {
-        if (controller?.signal.aborted) abandoned = true;
-        if (timer !== undefined) clearTimeout(timer);
-        if (!started) { pending.delete(pendingKey); releaseSlot(); }
-      }
+      await dispatchOne(target, pendingKey, releaseSlot);
     };
-    try {
-      if (cooling) { void response.body?.cancel().catch(() => undefined); await record(base); return; }
-      const unscopedSeeds = () => {
-        for (const seed of seeds) if (typeof seed !== 'string' && seed.scope === null) enqueue(seed, -1);
-      };
-      if (!bootstrap || scope) unscopedSeeds();
-      const discovered: ReadResponseWarmupTarget[] = [];
-      await inspect(base, response, discovered, catalogScope === 'credential' && !bootstrap);
-      if (bootstrap && !scope) {
-        enqueue(bootstrap.href);
-        const index = queue.findIndex((job) => job.url === bootstrap.href && job.scope === scope);
-        const job = index === -1 ? undefined : queue.splice(index, 1)[0];
-        if (job && stillCurrent() && Date.now() < end) await runOne(job);
-        if (!scope || !stillCurrent() || Date.now() >= end) return;
-      }
-      unscopedSeeds();
-      await load();
+    const bootstrapScope = async (bootstrap: URL) => {
+      enqueue(bootstrap.href);
+      const index = queue.findIndex((job) => job.url === bootstrap.href && job.scope === scope);
+      const job = index === -1 ? undefined : queue.splice(index, 1)[0];
+      if (job && stillCurrent() && Date.now() < end) await runOne(job);
+      return !!scope && stillCurrent() && Date.now() < end;
+    };
+    const seedQueue = (discovered: ReadResponseWarmupTarget[]) => {
       if (discoveryPriority === 'next') for (const target of discovered) enqueue(target, 1);
       for (const seed of seeds) if (typeof seed === 'string' || seed.scope !== null) enqueue(seed);
       if (discoveryPriority !== 'next') for (const target of discovered) enqueue(target);
-      await record(base);
-      const worker = async () => {
-        while (queue.length && stillCurrent() && Date.now() < end) {
-          const target = queue.shift(); if (!target) return;
-          await runOne(target);
+    };
+    const warmQueue = async () => {
+      try {
+        if (cooling) { void response.body?.cancel().catch(() => undefined); await record(base); return; }
+        const unscopedSeeds = () => {
+          for (const seed of seeds) if (typeof seed !== 'string' && seed.scope === null) enqueue(seed, -1);
+        };
+        if (!bootstrap || scope) unscopedSeeds();
+        const discovered: ReadResponseWarmupTarget[] = [];
+        await inspect(base, response, discovered, catalogScope === 'credential' && !bootstrap);
+        if (bootstrap && !scope && !await bootstrapScope(bootstrap)) return;
+        unscopedSeeds();
+        await load();
+        seedQueue(discovered);
+        await record(base);
+        const worker = async () => {
+          while (queue.length && stillCurrent() && Date.now() < end) {
+            const target = queue.shift(); if (!target) return;
+            await runOne(target);
+          }
+        };
+        await Promise.all(Array.from({ length:concurrency }, worker));
+      } catch { /* Background warming is best effort. */ }
+      finally {
+        if (!cooling && active.get(group) === marker) {
+          if (abandoned || queue.length > 0) active.delete(group);
+          else marker.until = Date.now() + cooldown;
         }
-      };
-      await Promise.all(Array.from({ length:concurrency }, worker));
-    } catch { /* Background warming is best effort. */ }
-    finally {
-      if (!cooling && active.get(group) === marker) {
-        if (abandoned || queue.length > 0) active.delete(group);
-        else marker.until = Date.now() + cooldown;
       }
-    }
+    };
+    await warmQueue();
     } finally { void response.body?.cancel().catch(() => undefined); }
   }
   return { start, invalidate, allowed, isInternal, verify, snapshot:() => generation, current:(value: number) => value === generation };

@@ -71,7 +71,8 @@ it('does not admit null, nonserializable, or an expired overtaken fill', async (
 import type { D1Database } from '@cloudflare/workers-types';
 import type { CacheStore, GeneratedCacheConfig, ReadResponse } from '../../src/core/types';
 import { CONFIG_FORMAT } from '../../src/core/limits';
-import { createD1CacheRuntime, d1PrismaCacheExtension } from '../../src/d1/env';
+import { createD1CacheRuntime, d1PrismaCacheExtension, withD1PrismaCache } from '../../src/d1/env';
+import { withYandexPrismaCache } from '../../src/yandex/prisma';
 import { cacheD1Read } from '../../src/d1/read';
 
 const profile = { envPrefix:'TEST', bindingNames:['DB'], bindingPrefixes:[], coordinatorNamePrefix:'test:', coordinatorClass:'CacheCoordinator', readModels:['Meta', 'Secret'], unfencedWriteTables:[] };
@@ -314,4 +315,52 @@ it('accepts canonical encoded values and rejects noncanonical or lossy tags', as
     entries.set(key, new Response(JSON.stringify({ started, expires:started + 5000, value })));
     expect(await regionalRead(key), JSON.stringify(value)).toEqual(accepted ? expect.objectContaining({ value:expect.anything() }) : null);
   }
+});
+
+function cachedPrismaClient<Client extends object>(kind: 'd1' | 'yandex', client: Client): Client {
+  const f = fixture();
+  return kind === 'd1'
+    ? withD1PrismaCache(client, f.database(), config)
+    : withYandexPrismaCache(client, { store:f.store, config, scope:'actor', readModels:profile.readModels, inTransaction:() => false });
+}
+
+it.each(['d1', 'yandex'] as const)('preserves native Prisma member receivers and lazy transaction identity (%s)', (kind) => {
+  const originalLazy = { then:vi.fn() };
+  const extendedLazy = { then:vi.fn() };
+  const marker = Symbol('client member');
+  const extended = Object.assign(new Map<string, unknown>([['actor', 'extended'], ['lazy', extendedLazy]]), { $on:Map.prototype.get, $transaction:Map.prototype.get, [marker]:'extended' });
+  const client = Object.assign(new Map<string, unknown>([['actor', 'original'], ['lazy', originalLazy], ['extra', true]]), { $on:Map.prototype.get, $transaction:Map.prototype.get, [marker]:'original' });
+  const extend = vi.fn(function(this: typeof client, extension: object) {
+    expect(this).toBe(client);
+    expect(extension).toHaveProperty('query.$allModels.$allOperations');
+    return extended;
+  });
+  const getter = vi.fn(function(this: typeof client) { expect(this).toBe(client); return extend; });
+  Object.defineProperty(client, '$extends', { get:getter });
+  const cached = cachedPrismaClient(kind, client);
+  expect(cached).not.toBe(client);
+  expect(cached.$on('actor')).toBe('original');
+  expect(cached.get('actor')).toBe('extended');
+  expect(cached.size).toBe(2);
+  expect(cached[marker]).toBe('extended');
+  expect(cached.$transaction('lazy')).toBe(kind === 'yandex' ? originalLazy : extendedLazy);
+  expect(originalLazy.then).not.toHaveBeenCalled();
+  expect(extendedLazy.then).not.toHaveBeenCalled();
+  expect(getter).toHaveBeenCalledTimes(1);
+  expect(extend).toHaveBeenCalledTimes(1);
+});
+
+it.each(['d1', 'yandex'] as const)('preserves Prisma extension refusal and thrown errors (%s)', (kind) => {
+  expect(() => cachedPrismaClient(kind, {})).toThrow(new TypeError('Prisma client must support $extends'));
+  expect(() => cachedPrismaClient(kind, { $extends:0 })).toThrow(new TypeError('Prisma client must support $extends'));
+  expect(() => cachedPrismaClient(kind, { $extends:() => null })).toThrow(new TypeError('Prisma extension returned no client'));
+  const failure = new Error('extension failure');
+  expect(() => cachedPrismaClient(kind, { $extends:() => { throw failure; } })).toThrow(failure);
+});
+
+it('keeps disabled D1 and invalid Yandex scopes on the original Prisma client', () => {
+  const client = { $extends:vi.fn() };
+  expect(withD1PrismaCache(client, {}, config)).toBe(client);
+  expect(withYandexPrismaCache(client, { store:fixture().store, config, scope:null, readModels:profile.readModels, inTransaction:() => false })).toBe(client);
+  expect(client.$extends).not.toHaveBeenCalled();
 });

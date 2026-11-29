@@ -1,4 +1,4 @@
-import { d1CacheRuntime } from './env';
+import { d1CacheRuntime } from './runtime';
 import { isD1BindingName, type D1CacheProfile } from './profile';
 import { createReadResponseLease, type ReadResponseWarmupOptions } from '../response-lease';
 

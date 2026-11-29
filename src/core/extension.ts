@@ -1,3 +1,4 @@
+import { remainingFillWait } from "./read-policy";
 import { CacheFillTimeoutError, localFillOwner, trackLocalFill, waitLocalOwner } from "./wait";
 import type { CacheExtensionOptions, InvalidationTarget, ReadResponse } from "./types";
 
@@ -24,10 +25,10 @@ export class CacheUnavailableError extends Error {
   }
 }
 
-export const DEFAULT_FILL_POLL_DELAYS_MS = [50, 100, 200, 500];
-export const DEFAULT_LOCK_MS = 30_000;
-export const DEFAULT_LEASE_MS = 60_000;
-export const DEFAULT_MAX_VALUE_BYTES = 1_500_000;
+const DEFAULT_FILL_POLL_DELAYS_MS = [50, 100, 200, 500];
+const DEFAULT_LOCK_MS = 30_000;
+const DEFAULT_LEASE_MS = 60_000;
+const DEFAULT_MAX_VALUE_BYTES = 1_500_000;
 
 type Query = (args: unknown) => Promise<unknown>;
 
@@ -94,6 +95,8 @@ function validateOptions(options: CacheExtensionOptions): void {
   validateShapes(options.shape);
 }
 
+type ReadHit = Extract<ReadResponse, { kind: "hit" }>;
+type CachedRead = { kind: "value"; value: unknown } | { kind: "retry" };
 export function createCacheExtension(options: CacheExtensionOptions) {
   validateOptions(options);
   const { config, store, unsafeTestHooks: hooks } = options;
@@ -193,10 +196,40 @@ export function createCacheExtension(options: CacheExtensionOptions) {
     }
   }
 
+  function readIdentity(model: string, operation: string, args: unknown, dataPath: unknown[]): unknown[] {
+    return [PLANNER_VERSION, config.cacheVersion, scope, ...(options.sessionCache ? [options.sessionCache.key()] : []), model, operation, dataPath, (options.keyArgs ? options.keyArgs(args) : args) ?? null];
+  }
+
+  async function failedReadDecode(error: unknown, response: ReadHit, key: string, args: unknown, query: Query): Promise<unknown> {
+    if (error instanceof CacheFillTimeoutError) throw error;
+    report(error, "decode");
+    if (response.refreshToken) await release(key, response.refreshToken);
+    return query(args);
+  }
+
+  async function consumeReadHit(ctx: ReadContext, response: ReadHit, args: unknown, query: Query, key: string): Promise<CachedRead> {
+    let value: unknown;
+    try {
+      value = decode(JSON.parse(response.value), options.decimal);
+      if (options.sessionCache) {
+        const cached = options.sessionCache.read(value);
+        if (!cached) {
+          if (response.refreshToken) await release(key, response.refreshToken);
+          return { kind: "retry" };
+        }
+        value = cached.value;
+      }
+    } catch (error) {
+      return { kind: "value", value: await failedReadDecode(error, response, key, args, query) };
+    }
+    await scheduleRefresh(ctx, response);
+    return { kind: "value", value };
+  }
+
   async function handleRead(model: string, operation: string, args: unknown, query: Query, dataPath: unknown[], fallbackOwner = false, waitDeadline?: number, pendingOwner = false): Promise<unknown> {
     let key: string;
     try {
-      const identity = [PLANNER_VERSION, config.cacheVersion, scope, ...(options.sessionCache ? [options.sessionCache.key()] : []), model, operation, dataPath, (options.keyArgs ? options.keyArgs(args) : args) ?? null];
+      const identity = readIdentity(model, operation, args, dataPath);
       key = `${model}:${await sha256Hex(stableStringify(identity))}`;
     } catch (error) {
       report(error, "key");
@@ -207,62 +240,63 @@ export function createCacheExtension(options: CacheExtensionOptions) {
     const deadline = waitDeadline ?? Date.now() + (options.fillWaitMs ?? lockMs);
     const localIdentity = store.coordinationIdentity ?? store;
     const localKey = JSON.stringify([generation, key]);
-    let rejectedValue: string | undefined;
-    for (let attempt = 0; ; attempt++) {
-      let response: ReadResponse;
-      try {
-        response = await store.read({ fences: ctx.fences, generation, key, lockMs, refresh: !!options.waitUntil, ...(rejectedValue === undefined ? {} : { rejectValue:rejectedValue }) });
-      } catch (error) {
-        report(error, "read");
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) throw new CacheFillTimeoutError();
+    const coordinatedRead = async (): Promise<unknown> => {
+      const unavailable = (): Promise<unknown> => {
+        const remaining = remainingFillWait(deadline);
         if (fallbackOwner || pendingOwner) return query(args);
         return localFillOwner(localIdentity, `${localKey}:fresh`, remaining, () => handleRead(model, operation, args, query, dataPath, true, deadline));
-      }
-      if (response.kind === "hit") {
-        let value: unknown;
-        try {
-          value = decode(JSON.parse(response.value), options.decimal);
-          if (options.sessionCache) {
-            const cached = options.sessionCache.read(value);
-            if (!cached) {
-              if (response.refreshToken) await release(key, response.refreshToken);
-              if (response.value === rejectedValue || Date.now() >= deadline) throw new CacheFillTimeoutError();
-              rejectedValue = response.value;
-              continue;
-            }
-            value = cached.value;
+      };
+      const fillMiss = (response: Extract<ReadResponse, { kind: "miss" }>): Promise<unknown> | null => {
+        if (response.lockToken) {
+          const token = response.lockToken;
+          const task = trackLocalFill(localIdentity, localKey, lockMs, () => fill(ctx, token, response.epochs));
+          if (options.waitUntil) {
+            try { options.waitUntil(task.then(() => undefined, () => undefined)); }
+            catch (error) { report(error, "waitUntil"); }
           }
+          return task;
+        }
+        if (response.pending) {
+          if (pendingOwner || fallbackOwner) return query(args);
+          const remaining = remainingFillWait(deadline);
+          return localFillOwner(localIdentity, `${localKey}:fresh`, remaining, () => handleRead(model, operation, args, query, dataPath, false, deadline, true));
+        }
+        return null;
+      };
+      let rejectedValue: string | undefined;
+      const finishHit = (response: ReadHit, cached: CachedRead): CachedRead => {
+        if (cached.kind === "value") return cached;
+        try {
+          if (response.value === rejectedValue || Date.now() >= deadline) throw new CacheFillTimeoutError();
+          rejectedValue = response.value;
+          return { kind: "retry" };
         } catch (error) {
-          if (error instanceof CacheFillTimeoutError) throw error;
-          report(error, "decode");
-          if (response.refreshToken) await release(key, response.refreshToken);
-          return query(args);
+          return { kind: "value", value: failedReadDecode(error, response, key, args, query) };
         }
-        await scheduleRefresh(ctx, response);
-        return value;
-      }
-      if (response.lockToken) {
-        const token = response.lockToken;
-        const task = trackLocalFill(localIdentity, localKey, lockMs, () => fill(ctx, token, response.epochs));
-        if (options.waitUntil) {
-          try { options.waitUntil(task.then(() => undefined, () => undefined)); }
-          catch (error) { report(error, "waitUntil"); }
+      };
+      for (let attempt = 0; ; attempt++) {
+        let response: ReadResponse;
+        try {
+          response = await store.read({ fences: ctx.fences, generation, key, lockMs, refresh: !!options.waitUntil, ...(rejectedValue === undefined ? {} : { rejectValue:rejectedValue }) });
+        } catch (error) {
+          report(error, "read");
+          return unavailable();
         }
-        return task;
+        if (response.kind === "hit") {
+          const cached = await consumeReadHit(ctx, response, args, query, key);
+          const decision = finishHit(response, cached);
+          if (decision.kind === "value") return decision.value;
+          continue;
+        }
+        const task = fillMiss(response);
+        if (task !== null) return task;
+        const remaining = remainingFillWait(deadline);
+        if (await waitLocalOwner(localIdentity, localKey, deadline)) continue;
+        const delay = pollDelays[Math.min(attempt, pollDelays.length - 1)] ?? 500;
+        await sleep(Math.min(Math.max(delay, 1), remaining));
       }
-      if (response.pending) {
-        if (pendingOwner || fallbackOwner) return query(args);
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) throw new CacheFillTimeoutError();
-        return localFillOwner(localIdentity, `${localKey}:fresh`, remaining, () => handleRead(model, operation, args, query, dataPath, false, deadline, true));
-      }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new CacheFillTimeoutError();
-      if (await waitLocalOwner(localIdentity, localKey, deadline)) continue;
-      const delay = pollDelays[Math.min(attempt, pollDelays.length - 1)] ?? 500;
-      await sleep(Math.min(Math.max(delay, 1), remaining));
-    }
+    };
+    return coordinatedRead();
   }
 
   async function withLease<T>(fences: string[], run: () => Promise<T>): Promise<T> {

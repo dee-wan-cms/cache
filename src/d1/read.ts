@@ -1,16 +1,15 @@
+import { readTtlPolicy, validReadTtl, remainingFillWait } from '../core/read-policy';
 import { CacheFillTimeoutError, waitForFill, localFillOwner, trackLocalFill } from '../core/wait';
 import { boundedValue } from '../core/bounded-value';
 import type { D1Database } from '@cloudflare/workers-types';
 import { decode, encode, sha256Hex, stableStringify } from '../core/codec';
-import { MAX_TTL_MS, MAX_VALUE_BYTES } from '../core/limits';
-import { d1CacheRuntime, type D1CacheRuntime } from './env';
+import { MAX_VALUE_BYTES } from '../core/limits';
+import { d1CacheRuntime, type D1CacheRuntime } from './runtime';
 import { regionalKey, regionalRead, regionalWrite } from './regional';
 import { limitRegionalDataUntil } from './regional-deadline';
 import { wrapD1SessionCacheValue, unwrapD1SessionCacheValue, advanceD1SessionBookmarks, d1SessionBookmarkFloor, trackD1SessionSource, runPrimaryD1SessionSource } from './session';
 
 const FENCES = ['g'];
-const DEFAULT_TTL_MS = 30_000;
-const DEFAULT_MAX_TTL_MS = 300_000;
 const MAX_IDENTITY_BYTES = 32_768;
 const MAX_VALUE_SIZE = Math.min(1_500_000, MAX_VALUE_BYTES);
 
@@ -63,6 +62,15 @@ export async function inspect(runtimes: readonly D1CacheRuntime[]): Promise<Snap
 export const sameSnapshots = (a: readonly Snapshot[], b: readonly Snapshot[] | null): boolean =>
   b !== null && a.length === b.length && a.every((item, index) => item.runtime.databaseId === b[index]?.runtime.databaseId && item.runtime.generation === b[index]?.runtime.generation && item.epoch === b[index]?.epoch);
 
+function admitDependency(byId: Map<string, D1CacheRuntime>, primary: D1CacheRuntime, runtime: D1CacheRuntime): boolean {
+  const prior = runtime.databaseId === primary.databaseId ? primary : byId.get(runtime.databaseId);
+  if (prior && (prior.generation !== runtime.generation || prior.coordinatorIdentity !== runtime.coordinatorIdentity || prior.coordinatorName !== runtime.coordinatorName)) return false;
+  if (runtime.databaseId === primary.databaseId) return true;
+  if (!runtime.store.inspectFences) return false;
+  byId.set(runtime.databaseId, prior ?? runtime);
+  return true;
+}
+
 export function dependencyRuntimes(database: object, dependencies: readonly object[]): D1CacheRuntime[] | null {
   if (dependencies.length > 32) return null;
   const primary = d1CacheRuntime(database);
@@ -71,13 +79,22 @@ export function dependencyRuntimes(database: object, dependencies: readonly obje
   for (const dependency of dependencies) {
     const runtime = d1CacheRuntime(dependency);
     if (!runtime || !runtime.readsEnabled) return null;
-    const prior = runtime.databaseId === primary.databaseId ? primary : byId.get(runtime.databaseId);
-    if (prior && (prior.generation !== runtime.generation || prior.coordinatorIdentity !== runtime.coordinatorIdentity || prior.coordinatorName !== runtime.coordinatorName)) return null;
-    if (runtime.databaseId === primary.databaseId) continue;
-    if (!runtime.store.inspectFences) return null;
-    byId.set(runtime.databaseId, prior ?? runtime);
+    if (!admitDependency(byId, primary, runtime)) return null;
   }
   return [...byId.values()].sort((a, b) => a.databaseId.localeCompare(b.databaseId));
+}
+
+function validReadIdentity(options: { scope: unknown; key: unknown }): boolean {
+  return !(options.scope === undefined || options.scope === null || !boundedValue(options.scope, MAX_IDENTITY_BYTES, true) || !boundedValue(options.key, MAX_IDENTITY_BYTES, true));
+}
+
+export function admitD1RegionalHit(hit: Awaited<ReturnType<typeof regionalRead>>, primary: D1CacheRuntime, dependencies: readonly D1CacheRuntime[]) {
+  if (!hit) return null;
+  const cached = unwrapD1SessionCacheValue(hit.value, [primary, ...dependencies].map((item) => item.databaseId));
+  if (!cached) return null;
+  if (cached.bookmarks) advanceD1SessionBookmarks(cached.bookmarks);
+  limitRegionalDataUntil(hit.expires);
+  return cached;
 }
 
 export function cacheD1Read<T>(database: D1Database, options: D1ReadOptions<T>, load: () => Promise<T>): Promise<T> {
@@ -86,12 +103,9 @@ export function cacheD1Read<T>(database: D1Database, options: D1ReadOptions<T>, 
 
 async function cacheD1ReadInternal<T>(database: D1Database, options: D1ReadOptions<T>, load: () => Promise<T>, fallbackOwner: boolean, waitDeadline?: number, pendingOwner = false): Promise<T> {
   const primary = d1CacheRuntime(database);
-  const ceiling = options.ttlMs ?? DEFAULT_TTL_MS;
-  const maxTtl = options.maxTtlMs === undefined ? DEFAULT_MAX_TTL_MS : options.maxTtlMs;
-  const ttlPolicy = options.maxTtlMs === undefined ? [] : [['maxTtlMs', maxTtl], ['ttlMs', ceiling]];
-  const jitter = options.ttlJitterRatio ?? 0.1;
-  const ttl = Math.max(1, Math.floor(ceiling * (1 - Math.random() * jitter)));
-  if (!primary || !primary.readsEnabled || !Number.isSafeInteger(maxTtl) || maxTtl < 1 || maxTtl > MAX_TTL_MS || !Number.isFinite(ceiling) || ceiling < 1 || ceiling > maxTtl || !Number.isFinite(jitter) || jitter < 0 || jitter > 1 || options.scope === undefined || options.scope === null || !boundedValue(options.scope, MAX_IDENTITY_BYTES, true) || !boundedValue(options.key, MAX_IDENTITY_BYTES, true)) return load();
+  const policy = readTtlPolicy(options);
+  const { ttlPolicy, ttl } = policy;
+  if (!primary || !primary.readsEnabled || !validReadTtl(policy) || !validReadIdentity(options)) return load();
   const source = () => runPrimaryD1SessionSource(load);
   const runtimes = dependencyRuntimes(database, options.dependencies ?? []);
   if (!runtimes) return source();
@@ -99,13 +113,11 @@ async function cacheD1ReadInternal<T>(database: D1Database, options: D1ReadOptio
   const regional = regionalIdentities.every((identity) => identity[3])
     ? await regionalKey(options.regionalTtlMs, ['d1-read', d1SessionBookmarkFloor() ? 'session-v1' : null, options.regionalTtlMs, regionalIdentities, options.scope, options.key, ...ttlPolicy]) : null;
   const hit = await regionalRead(regional, options.regionalTtlMs);
-  if (hit) {
-    const cached = unwrapD1SessionCacheValue(hit.value, [primary, ...runtimes].map((runtime) => runtime.databaseId));
-    if (cached) { if (cached.bookmarks) advanceD1SessionBookmarks(cached.bookmarks); limitRegionalDataUntil(hit.expires); return cached.value as T; }
-  }
+  const regionalHit = admitD1RegionalHit(hit, primary, runtimes);
+  if (regionalHit) return regionalHit.value as T;
   const started = Date.now();
   const snapshot = await inspect(runtimes);
-  if (!snapshot) {
+  const unavailable = async (): Promise<T> => {
     if (fallbackOwner || pendingOwner) {
       if (waitDeadline !== undefined && Date.now() >= waitDeadline) throw new CacheFillTimeoutError();
       return source();
@@ -114,72 +126,82 @@ async function cacheD1ReadInternal<T>(database: D1Database, options: D1ReadOptio
     try { fallbackKey = `dependency:${await sha256Hex(stableStringify([primary.databaseId, primary.generation, regionalIdentities, options.scope, options.key, ...ttlPolicy]))}`; }
     catch { return source(); }
     const deadline = waitDeadline ?? Date.now() + 30_000;
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new CacheFillTimeoutError();
+    const remaining = remainingFillWait(deadline);
     return localFillOwner(primary.store.coordinationIdentity ?? primary.store, fallbackKey, remaining, () => cacheD1ReadInternal(database, options, load, true, deadline));
-  }
+  };
+  if (!snapshot) return unavailable();
   let key: string;
   try {
     const identity = stableStringify(['d1-read-v1', d1SessionBookmarkFloor() ? 'session-v1' : null, primary.databaseId, primary.generation, options.scope, options.key, snapshot.map(({ runtime, epoch }) => [runtime.databaseId, runtime.generation, epoch]), ...ttlPolicy]);
     if (new TextEncoder().encode(identity).byteLength > MAX_IDENTITY_BYTES) return load();
     key = `d1:${await sha256Hex(identity)}`;
   } catch { return load(); }
-  const request = { key, fences:FENCES, generation:primary.generation, lockMs:30_000, refresh:false };
-  const deadline = waitDeadline ?? Date.now() + request.lockMs;
-  const localIdentity = primary.store.coordinationIdentity ?? primary.store;
-  const localKey = JSON.stringify([request.generation, key]);
-  const fallback = () => {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new CacheFillTimeoutError();
-    if (fallbackOwner || pendingOwner) return source();
-    return localFillOwner(localIdentity, `${localKey}:fresh`, remaining, () => cacheD1ReadInternal(database, options, load, true, deadline));
-  };
-  let result;
-  try { result = await waitForFill(primary.store, request, deadline); }
-  catch (error) { if (error instanceof CacheFillTimeoutError) throw error; return fallback(); }
-  let rejected: string | undefined;
-  while (result.kind === 'hit') {
-    try {
-      const raw: unknown = decode(JSON.parse(result.value));
-      const cached = unwrapD1SessionCacheValue(raw, [primary, ...runtimes].map((runtime) => runtime.databaseId));
-      const value = cached?.value;
-      if (cached && boundedValue(value, MAX_VALUE_SIZE, false) && sameSnapshots(snapshot, await inspect(runtimes))) {
-        if (cached.bookmarks) advanceD1SessionBookmarks(cached.bookmarks);
-        await regionalWrite(regional, options.regionalTtlMs, started, raw);
-        return value as T;
-      }
-    } catch { /* Invalid cached values are read from the source. */ }
-    if (result.value === rejected || Date.now() >= deadline) throw new CacheFillTimeoutError();
-    rejected = result.value;
-    try { result = await waitForFill(primary.store, { ...request, rejectValue:result.value }, deadline); }
+  const coordinatedRead = async (): Promise<T> => {
+    const request = { key, fences:FENCES, generation:primary.generation, lockMs:30_000, refresh:false };
+    const deadline = waitDeadline ?? Date.now() + request.lockMs;
+    const localIdentity = primary.store.coordinationIdentity ?? primary.store;
+    const localKey = JSON.stringify([request.generation, key]);
+    const fallback = () => {
+      const remaining = remainingFillWait(deadline);
+      if (fallbackOwner || pendingOwner) return source();
+      return localFillOwner(localIdentity, `${localKey}:fresh`, remaining, () => cacheD1ReadInternal(database, options, load, true, deadline));
+    };
+    const pendingRead = (): Promise<T> => {
+      if (pendingOwner || fallbackOwner) return source();
+      const remaining = remainingFillWait(deadline);
+      return localFillOwner(localIdentity, `${localKey}:fresh`, remaining, () => cacheD1ReadInternal(database, options, load, false, deadline, true));
+    };
+    let result;
+    try { result = await waitForFill(primary.store, request, deadline); }
     catch (error) { if (error instanceof CacheFillTimeoutError) throw error; return fallback(); }
-  }
-  if (result.pending) {
-    if (pendingOwner || fallbackOwner) return source();
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new CacheFillTimeoutError();
-    return localFillOwner(localIdentity, `${localKey}:fresh`, remaining, () => cacheD1ReadInternal(database, options, load, false, deadline, true));
-  }
-  if (!result.lockToken) return source();
-  const lockToken = result.lockToken;
-  return trackLocalFill(localIdentity, localKey, request.lockMs, async () => {
-  try {
-    const tracked = await trackD1SessionSource(source);
-    const value = tracked.value;
-    try {
-      if (value !== null && value !== undefined && boundedValue(value, MAX_VALUE_SIZE, false) && (options.cacheable?.(value) ?? true)) {
-        const cachedValue = wrapD1SessionCacheValue(value, tracked.bookmarks);
-        if (cachedValue && typeof cachedValue === 'object' && Reflect.get(cachedValue, 'd1SessionCache') === 0) return value;
-        const text = JSON.stringify(encode(cachedValue));
-        if (new TextEncoder().encode(text).byteLength <= MAX_VALUE_SIZE && sameSnapshots(snapshot, await inspect(runtimes))) {
-          const written = await primary.store.write({ key, lockToken, snapshot: result.epochs, ttlMs: ttl, softTtlMs: ttl, value: text });
-          if (regional && written.ok && sameSnapshots(snapshot, await inspect(runtimes))) await regionalWrite(regional, options.regionalTtlMs, started, cachedValue);
+    const promoteHit = async (response: Extract<Awaited<ReturnType<typeof waitForFill>>, { kind:'hit' }>): Promise<{ hit:true; value:unknown } | { hit:false }> => {
+      try {
+        const raw: unknown = decode(JSON.parse(response.value));
+        const cached = unwrapD1SessionCacheValue(raw, [primary, ...runtimes].map((runtime) => runtime.databaseId));
+        const value = cached?.value;
+        if (cached && boundedValue(value, MAX_VALUE_SIZE, false) && sameSnapshots(snapshot, await inspect(runtimes))) {
+          if (cached.bookmarks) advanceD1SessionBookmarks(cached.bookmarks);
+          await regionalWrite(regional, options.regionalTtlMs, started, raw);
+          return { hit:true, value };
         }
-      }
-    } catch { /* The source result remains authoritative when caching fails. */ }
-    return value;
-  } finally {
-    try { await primary.store.release({ key, lockToken }); } catch { /* The lock expires if the coordinator cannot be reached. */ }
-  }
-  });
+      } catch { /* Invalid cached values are read from the source. */ }
+      return { hit:false };
+    };
+    let rejected: string | undefined;
+    const rejectHit = (response: Extract<Awaited<ReturnType<typeof waitForFill>>, { kind:'hit' }>): void => {
+      if (response.value === rejected || Date.now() >= deadline) throw new CacheFillTimeoutError();
+      rejected = response.value;
+    };
+    while (result.kind === 'hit') {
+      const cached = await promoteHit(result);
+      if (cached.hit) return cached.value as T;
+      rejectHit(result);
+      try { result = await waitForFill(primary.store, { ...request, rejectValue:result.value }, deadline); }
+      catch (error) { if (error instanceof CacheFillTimeoutError) throw error; return fallback(); }
+    }
+    if (result.pending) return pendingRead();
+    if (!result.lockToken) return source();
+    const lockToken = result.lockToken;
+    return trackLocalFill(localIdentity, localKey, request.lockMs, async () => {
+    try {
+      const tracked = await trackD1SessionSource(source);
+      const value = tracked.value;
+      try {
+        if (value !== null && value !== undefined && boundedValue(value, MAX_VALUE_SIZE, false) && (options.cacheable?.(value) ?? true)) {
+          const cachedValue = wrapD1SessionCacheValue(value, tracked.bookmarks);
+          if (cachedValue && typeof cachedValue === 'object' && Reflect.get(cachedValue, 'd1SessionCache') === 0) return value;
+          const text = JSON.stringify(encode(cachedValue));
+          if (new TextEncoder().encode(text).byteLength <= MAX_VALUE_SIZE && sameSnapshots(snapshot, await inspect(runtimes))) {
+            const written = await primary.store.write({ key, lockToken, snapshot: result.epochs, ttlMs: ttl, softTtlMs: ttl, value: text });
+            if (regional && written.ok && sameSnapshots(snapshot, await inspect(runtimes))) await regionalWrite(regional, options.regionalTtlMs, started, cachedValue);
+          }
+        }
+      } catch { /* The source result remains authoritative when caching fails. */ }
+      return value;
+    } finally {
+      try { await primary.store.release({ key, lockToken }); } catch { /* The lock expires if the coordinator cannot be reached. */ }
+    }
+    });
+  };
+  return coordinatedRead();
 }

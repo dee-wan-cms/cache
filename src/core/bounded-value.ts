@@ -17,6 +17,9 @@ export function boundedValue(value: unknown, maxBytes: number, identity: boolean
     if (typeof part !== 'object' || seen.has(part)) return false;
     if (part instanceof Date) return Number.isFinite(part.getTime());
     if (part instanceof Uint8Array) { bytes -= part.byteLength * 2; return bytes >= 0; }
+    return checkObject(part, depth);
+  };
+  const checkObject = (part: object, depth: number): boolean => {
     const prototype: unknown = Object.getPrototypeOf(part);
     if (!Array.isArray(part) && prototype !== Object.prototype) return false;
     if (Object.getOwnPropertySymbols(part).length > 0) return false;

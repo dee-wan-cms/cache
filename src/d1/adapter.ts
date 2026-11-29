@@ -9,30 +9,51 @@ const fence = ['g'];
 const lexemes = /\s+|--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'?|`(?:[^`]|``)*`?|"(?:[^"]|"")*"?|\[[^\]]*\]?|[A-Za-z_][A-Za-z0-9_$]*|[\s\S]/g;
 const safePragmas = new Set(['database_list', 'table_list', 'table_info', 'table_xinfo', 'index_list', 'index_info', 'index_xinfo', 'foreign_key_list']);
 
+function sqlTokens(sql: string): string[] {
+  const tokens = [...sql.matchAll(lexemes)].map(([token = '']) => token).filter((token) => !/^(?:\s|--|\/\*)/.test(token));
+  if (tokens.at(-1) === ';') tokens.pop();
+  return tokens;
+}
+
+function groupEnd(tokens: string[], index: number): number | null {
+  if (tokens[index] !== '(') return null;
+  let depth = 0;
+  do {
+    if (tokens[index] === '(') depth++;
+    if (tokens[index] === ')') depth--;
+    index++;
+  } while (index < tokens.length && depth > 0);
+  return depth === 0 ? index : null;
+}
+
+function cteEnd(tokens: string[], index: number): number | null {
+  const word = (position: number) => tokens[position]?.toLowerCase();
+  if (!/^(?:[A-Za-z_][A-Za-z0-9_$]*|`[^`]+`|"[^"]+"|\[[^\]]+\])$/.test(tokens[index] ?? '')) return null;
+  index++;
+  if (tokens[index] === '(') {
+    const next = groupEnd(tokens, index);
+    if (next === null) return null;
+    index = next;
+  }
+  if (word(index++) !== 'as') return null;
+  if (word(index) === 'not') index++;
+  if (word(index) === 'materialized') index++;
+  if (tokens[index] !== '(' || !['select', 'with'].includes(word(index + 1) ?? '')) return null;
+  const bodyEnd = groupEnd(tokens, index);
+  if (bodyEnd === null) return null;
+  index = bodyEnd;
+  return index;
+}
+
 function operationOf(tokens: string[], start = 0): string | undefined {
   const word = (index: number) => tokens[index]?.toLowerCase();
   if (word(start) !== 'with') return word(start);
   let index = start + 1;
   if (word(index) === 'recursive') index++;
-  const group = (): boolean => {
-    if (tokens[index] !== '(') return false;
-    let depth = 0;
-    do {
-      if (tokens[index] === '(') depth++;
-      if (tokens[index] === ')') depth--;
-      index++;
-    } while (index < tokens.length && depth > 0);
-    return depth === 0;
-  };
   while (index < tokens.length) {
-    if (!/^(?:[A-Za-z_][A-Za-z0-9_$]*|`[^`]+`|"[^"]+"|\[[^\]]+\])$/.test(tokens[index] ?? '')) return undefined;
-    index++;
-    if (tokens[index] === '(' && !group()) return undefined;
-    if (word(index++) !== 'as') return undefined;
-    if (word(index) === 'not') index++;
-    if (word(index) === 'materialized') index++;
-    if (tokens[index] !== '(' || !['select', 'with'].includes(word(index + 1) ?? '')) return undefined;
-    if (!group()) return undefined;
+    const next = cteEnd(tokens, index);
+    if (next === null) return undefined;
+    index = next;
     if (tokens[index] !== ',') return word(index);
     index++;
   }
@@ -40,43 +61,57 @@ function operationOf(tokens: string[], start = 0): string | undefined {
 }
 
 export function isReadonly(sql: string): boolean {
-  const tokens = [...sql.matchAll(lexemes)].map(([token = '']) => token).filter((token) => !/^(?:\s|--|\/\*)/.test(token));
-  if (tokens.at(-1) === ';') tokens.pop();
+  const tokens = sqlTokens(sql);
   const first = tokens[0]?.toLowerCase();
   const pragmaName = first === 'pragma' ? (tokens[2] === '.' ? tokens[3] : tokens[1])?.toLowerCase() : undefined;
   const readonlyPragma = first === 'pragma' && pragmaName !== undefined && safePragmas.has(pragmaName) && !tokens.includes('=');
   return !tokens.includes(';') && (operationOf(tokens) === 'select' || readonlyPragma);
 }
 
-function needsWriteFence(sql: string, unrelatedWrites: ReadonlySet<string>): boolean {
-  const tokens = [...sql.matchAll(lexemes)].map(([token = '']) => token).filter((token) => !/^(?:\s|--|\/\*)/.test(token));
-  if (tokens.at(-1) === ';') tokens.pop();
-  if (tokens.includes(';')) return true;
+function tableIdentifier(token: string | undefined): string | null {
+  if (!token) return null;
+  if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(token)) return token.toLowerCase();
+  if (/^"[A-Za-z_][A-Za-z0-9_$]*"$/.test(token) || /^`[A-Za-z_][A-Za-z0-9_$]*`$/.test(token) || /^\[[A-Za-z_][A-Za-z0-9_$]*\]$/.test(token)) return token.slice(1, -1).toLowerCase();
+  return null;
+}
+
+function writeTarget(tokens: string[], index: number): { name: string; next: number } | null {
+  let target = tableIdentifier(tokens[index++]);
+  if (tokens[index] === '.') {
+    if (target !== 'main') return null;
+    index++;
+    target = tableIdentifier(tokens[index++]);
+  }
+  return target ? { name: target, next: index } : null;
+}
+
+function writePrefix(tokens: string[]): { operation: string; index: number } | null {
   let index = 0;
   const word = () => tokens[index]?.toLowerCase();
   const operation = word();
-  if (operation !== 'insert' && operation !== 'update' && operation !== 'delete') return true;
+  if (operation !== 'insert' && operation !== 'update' && operation !== 'delete') return null;
   index++;
   if ((operation === 'insert' || operation === 'update') && word() === 'or') {
     index++;
-    if (!['rollback', 'abort', 'replace', 'fail', 'ignore'].includes(word() ?? '')) return true;
+    if (!['rollback', 'abort', 'replace', 'fail', 'ignore'].includes(word() ?? '')) return null;
     index++;
   }
-  if (operation === 'insert') { if (word() !== 'into') return true; index++; }
-  if (operation === 'delete') { if (word() !== 'from') return true; index++; }
-  const identifier = (token: string | undefined): string | null => {
-    if (!token) return null;
-    if (/^[A-Za-z_][A-Za-z0-9_$]*$/.test(token)) return token.toLowerCase();
-    if (/^"[A-Za-z_][A-Za-z0-9_$]*"$/.test(token) || /^`[A-Za-z_][A-Za-z0-9_$]*`$/.test(token) || /^\[[A-Za-z_][A-Za-z0-9_$]*\]$/.test(token)) return token.slice(1, -1).toLowerCase();
-    return null;
-  };
-  let target = identifier(tokens[index++]);
-  if (tokens[index] === '.') {
-    if (target !== 'main') return true;
-    index++;
-    target = identifier(tokens[index++]);
-  }
-  if (!target || !unrelatedWrites.has(target)) return true;
+  if (operation === 'insert') { if (word() !== 'into') return null; index++; }
+  if (operation === 'delete') { if (word() !== 'from') return null; index++; }
+  return { operation, index };
+}
+
+function needsWriteFence(sql: string, unrelatedWrites: ReadonlySet<string>): boolean {
+  const tokens = sqlTokens(sql);
+  if (tokens.includes(';')) return true;
+  const prefix = writePrefix(tokens);
+  if (!prefix) return true;
+  let { index } = prefix;
+  const { operation } = prefix;
+  const word = () => tokens[index]?.toLowerCase();
+  const target = writeTarget(tokens, index);
+  if (!target || !unrelatedWrites.has(target.name)) return true;
+  index = target.next;
   if (operation === 'update' && word() !== 'set') return true;
   if (operation === 'delete' && !['where', 'returning'].includes(word() ?? '') && index !== tokens.length) return true;
   return false;

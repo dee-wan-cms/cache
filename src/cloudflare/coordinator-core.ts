@@ -33,18 +33,18 @@ export interface CoordinatorLimits {
   maxStoredBytes?: number;
 }
 
-export { MAX_LEASE_MS, MAX_LOCK_MS, MAX_TTL_MS };
+export { MAX_LEASE_MS, MAX_LOCK_MS };
 export const FENCE_RETENTION_MS = 2 * MAX_LOCK_MS;
 export const SWEEP_LIMIT = 50;
 export const FENCE_COLLECT_LIMIT = 100;
 export const PURGE_LIMIT = 500;
-export const EVICTION_BATCH = 50;
-export const MAX_EVICTION_ROUNDS = 20;
-export const MAX_STORED_BYTES = 1024 * 1024 * 1024;
-export const MAX_KEY_LENGTH = 1024;
-export const MAX_TOKEN_LENGTH = 128;
-export const MAX_FENCE_LENGTH = 512;
-export const MAX_FENCES_PER_REQUEST = 5000;
+const EVICTION_BATCH = 50;
+const MAX_EVICTION_ROUNDS = 20;
+const MAX_STORED_BYTES = 1024 * 1024 * 1024;
+const MAX_KEY_LENGTH = 1024;
+const MAX_TOKEN_LENGTH = 128;
+const MAX_FENCE_LENGTH = 512;
+const MAX_FENCES_PER_REQUEST = 5000;
 
 const MAX_BOUND_PARAMETERS = 90;
 
@@ -286,6 +286,25 @@ export function createCoordinatorCore(sql: SqlLike, newToken: () => string, tran
     return snapshot !== null && matches(snapshot, epochs(Object.keys(snapshot)));
   }
 
+  function readEntry(request: ReadRequest, now: number, entry: Row | undefined, lockLive: boolean): ReadResponse | null {
+    if (entry && Number(entry.expires_at) > now) {
+      const snapshot = parseSnapshot(String(entry.snapshot));
+      const current = epochs([...request.fences, ...Object.keys(snapshot ?? {})]);
+      if (snapshot && matches(snapshot, current) && String(entry.value) !== request.rejectValue) {
+        const refreshable =
+          request.refresh === true && now >= Number(entry.soft_expires_at) && !lockLive && !pending(request.fences, now);
+        return {
+          epochs: Object.fromEntries(request.fences.map((fence) => [fence, current[fence] ?? 0])),
+          freshUntil: Math.min(Number(entry.soft_expires_at), Number(entry.expires_at)),
+          kind: "hit",
+          refreshToken: refreshable ? writeLock(request.key, request.lockMs, now, "refresh") : null,
+          value: String(entry.value),
+        };
+      }
+    }
+    return null;
+  }
+
   return {
     inspectFences(request: InspectFencesRequest, now: number): InspectFencesResponse {
       assertRequest(isFenceList(request.fences) && isGeneration(request.generation), 'invalid inspectFences request');
@@ -338,21 +357,8 @@ export function createCoordinatorCore(sql: SqlLike, newToken: () => string, tran
         const entry = rows("SELECT value, snapshot, soft_expires_at, expires_at FROM entries WHERE key = ?", request.key)[0];
         const lock = rows("SELECT expires_at, kind, acquired_at FROM locks WHERE key = ?", request.key)[0];
         const lockLive = lock !== undefined && Number(lock.expires_at) > now;
-        if (entry && Number(entry.expires_at) > now) {
-          const snapshot = parseSnapshot(String(entry.snapshot));
-          const current = epochs([...request.fences, ...Object.keys(snapshot ?? {})]);
-          if (snapshot && matches(snapshot, current) && String(entry.value) !== request.rejectValue) {
-            const refreshable =
-              request.refresh === true && now >= Number(entry.soft_expires_at) && !lockLive && !pending(request.fences, now);
-            return {
-              epochs: Object.fromEntries(request.fences.map((fence) => [fence, current[fence] ?? 0])),
-              freshUntil: Math.min(Number(entry.soft_expires_at), Number(entry.expires_at)),
-              kind: "hit",
-              refreshToken: refreshable ? writeLock(request.key, request.lockMs, now, "refresh") : null,
-              value: String(entry.value),
-            };
-          }
-        }
+        const hit = readEntry(request, now, entry, lockLive);
+        if (hit) return hit;
         if (entry && request.rejectValue === String(entry.value) && lockLive) {
           return { kind: "miss", epochs: epochs(request.fences), lockHeldForMs: Math.max(0, now - Number(lock.acquired_at)), lockToken: null, pending: pending(request.fences, now) };
         }

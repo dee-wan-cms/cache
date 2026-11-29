@@ -339,6 +339,95 @@ export function createRegionalStore(
       cancelled = true;
     }
   };
+  const readFromStore = async (request: ReadRequest, revision: number, started: number): Promise<ReadResponse> => {
+    const result = await store.read(request);
+    if (result.kind === "miss")
+      remember(
+        result.pending ? null : result.lockToken,
+        request,
+        result.epochs,
+        revision,
+        started,
+      );
+    else {
+      remember(
+        result.refreshToken,
+        request,
+        result.epochs,
+        revision,
+        started,
+      );
+      if (
+        request.generation === generation &&
+        result.refreshToken === null &&
+        typeof result.freshUntil === "number" &&
+        Number.isSafeInteger(result.freshUntil) &&
+        result.freshUntil > started &&
+        sameFences(
+          fencesFor(request.fences),
+          fencesFor(Object.keys(result.epochs)),
+        )
+      ) {
+        await promote(
+          revision,
+          request.key,
+          request.fences,
+          started,
+          result.freshUntil - started,
+          { value: result.value, epochs: result.epochs },
+        );
+      }
+    }
+    return result;
+  };
+  const regionalHitCurrent = (
+    hit: { value: unknown; expires: number },
+    cached: NonNullable<ReturnType<typeof payload>>,
+    request: ReadRequest,
+    revision: number,
+  ): boolean => {
+    return cached.value !== request.rejectValue &&
+      revision === state.revision &&
+      !blocked() &&
+      cached.sourceStarted > state.floor &&
+      hit.expires > now() &&
+      hit.expires > cached.sourceStarted &&
+      hit.expires <= cached.sourceStarted + ttlMs &&
+      sameFences(
+        fencesFor(request.fences),
+        fencesFor(Object.keys(cached.epochs)),
+      );
+  };
+  const repairFailedEnds = async (failed: [string, EndWriteRequest][]): Promise<boolean> => {
+    let failedAttempt = false;
+    for (const [token, request] of failed) {
+      if (state.failedEnds.get(token) !== request) continue;
+      try {
+        if (state.tokenQueues.has(token)) continue;
+        await withinCoordinatorDeadline(
+          serializeToken(token, async () => {
+            if (state.failedEnds.get(token) !== request) return;
+            await store.endWrite({
+              token: request.token,
+              fences: [...request.fences],
+            });
+            if (state.failedEnds.get(token) === request) {
+              state.failedEnds.delete(token);
+              state.pending.delete(token);
+              bump();
+            }
+          }),
+        );
+      } catch {
+        failedAttempt = true;
+        if (state.failedEnds.get(token) === request) {
+          state.failedEnds.delete(token);
+          state.failedEnds.set(token, request);
+        }
+      }
+    }
+    return failedAttempt;
+  };
   const repair = () => {
     if (
       !options.waitUntil ||
@@ -356,33 +445,7 @@ export function createRegionalStore(
     const task = Promise.resolve()
       .then(async () => {
         if (cancelled) return;
-        let failedAttempt = false;
-        for (const [token, request] of failed) {
-          if (state.failedEnds.get(token) !== request) continue;
-          try {
-            if (state.tokenQueues.has(token)) continue;
-            await withinCoordinatorDeadline(
-              serializeToken(token, async () => {
-                if (state.failedEnds.get(token) !== request) return;
-                await store.endWrite({
-                  token: request.token,
-                  fences: [...request.fences],
-                });
-                if (state.failedEnds.get(token) === request) {
-                  state.failedEnds.delete(token);
-                  state.pending.delete(token);
-                  bump();
-                }
-              }),
-            );
-          } catch {
-            failedAttempt = true;
-            if (state.failedEnds.get(token) === request) {
-              state.failedEnds.delete(token);
-              state.failedEnds.set(token, request);
-            }
-          }
-        }
+        let failedAttempt = await repairFailedEnds(failed);
         if (unsafeVersion !== null) {
           try {
             await withinCoordinatorDeadline(store.invalidate([GLOBAL_FENCE]));
@@ -494,17 +557,7 @@ export function createRegionalStore(
         if (
           hit &&
           cached &&
-          cached.value !== request.rejectValue &&
-          revision === state.revision &&
-          !blocked() &&
-          cached.sourceStarted > state.floor &&
-          hit.expires > now() &&
-          hit.expires > cached.sourceStarted &&
-          hit.expires <= cached.sourceStarted + ttlMs &&
-          sameFences(
-            fencesFor(request.fences),
-            fencesFor(Object.keys(cached.epochs)),
-          )
+          regionalHitCurrent(hit, cached, request, revision)
         ) {
           if (key && hit.expires - now() <= ttlMs / 2)
             refreshAhead(key, request, revision);
@@ -517,45 +570,7 @@ export function createRegionalStore(
           };
         }
       }
-      const result = await store.read(request);
-      if (result.kind === "miss")
-        remember(
-          result.pending ? null : result.lockToken,
-          request,
-          result.epochs,
-          revision,
-          started,
-        );
-      else {
-        remember(
-          result.refreshToken,
-          request,
-          result.epochs,
-          revision,
-          started,
-        );
-        if (
-          request.generation === generation &&
-          result.refreshToken === null &&
-          typeof result.freshUntil === "number" &&
-          Number.isSafeInteger(result.freshUntil) &&
-          result.freshUntil > started &&
-          sameFences(
-            fencesFor(request.fences),
-            fencesFor(Object.keys(result.epochs)),
-          )
-        ) {
-          await promote(
-            revision,
-            request.key,
-            request.fences,
-            started,
-            result.freshUntil - started,
-            { value: result.value, epochs: result.epochs },
-          );
-        }
-      }
-      return result;
+      return readFromStore(request, revision, started);
     },
     async release(request) {
       state.fills.delete(request.lockToken);

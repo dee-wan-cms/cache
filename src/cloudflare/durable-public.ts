@@ -54,14 +54,21 @@ export type DurableAuthority = {
 
 export type AuthorityRecord = { value: DurableAuthority; etag: string };
 
-function validAuthority(value: object): value is DurableAuthority {
-  const validCommand = (entry: unknown) => entry === null || entry === undefined || (!!entry && typeof entry === 'object' && /^[a-f0-9]{64}$/.test(String(Reflect.get(entry, 'keyHash'))) && /^[a-f0-9]{64}$/.test(String(Reflect.get(entry, 'claimHash'))));
+const validCommand = (entry: unknown) => entry === null || entry === undefined || (!!entry && typeof entry === 'object' && /^[a-f0-9]{64}$/.test(String(Reflect.get(entry, 'keyHash'))) && /^[a-f0-9]{64}$/.test(String(Reflect.get(entry, 'claimHash'))));
+type AuthorityStatus = object & { state: unknown; intent: 'publish' | 'withdraw' | null };
+function validAuthorityStatus(value: object): value is AuthorityStatus {
   if ('command' in value && !validCommand(value.command)) return false;
   if (!('format' in value) || value.format !== 1 || !('state' in value) ||
       !['active', 'pending', 'denied'].includes(String(value.state))) return false;
   if (!('intent' in value) || (value.intent !== null && value.intent !== 'publish' && value.intent !== 'withdraw')) return false;
+  return true;
+}
+function validAuthorityFences(value: object): value is object & { fence: unknown } {
   if (!('fence' in value) || !Number.isSafeInteger(value.fence) || Number(value.fence) < 0) return false;
   if (!('markerFence' in value) || !Number.isSafeInteger(value.markerFence) || Number(value.markerFence) < 0 || Number(value.markerFence) > Number(value.fence)) return false;
+  return true;
+}
+function validPreviousPublication(value: AuthorityStatus & { fence: unknown }): boolean {
   if (!('previousPublication' in value)) return false;
   if (value.previousPublication !== null) {
     const prior = value.previousPublication;
@@ -71,12 +78,20 @@ function validAuthority(value: object): value is DurableAuthority {
         !Number.isSafeInteger(Reflect.get(prior, 'markerFence')) || Number(Reflect.get(prior, 'markerFence')) < 0 ||
         Number(Reflect.get(prior, 'markerFence')) >= Number(value.fence) || !validCommand(Reflect.get(prior, 'command'))) return false;
   }
+  return true;
+}
+function validAuthorityTransition(value: AuthorityStatus): boolean {
   if ((value.state === 'pending') !== (value.intent === 'withdraw')) return false;
   if (!('previousState' in value) || (value.intent === null && value.previousState !== null) ||
       (value.intent !== null && value.previousState !== 'active' && value.previousState !== 'denied')) return false;
+  return true;
+}
+function validAuthorityRollback(value: object): boolean {
   if (!('rollback' in value) || !Array.isArray(value.rollback) || value.rollback.length > 2 ||
       !value.rollback.every((generation: unknown) => !!generation && typeof generation === 'object' && validGeneration(generation) && Reflect.get(generation, 'state') === 'active')) return false;
-  if (!('candidate' in value) || (value.intent === null && value.candidate !== null)) return false;
+  return true;
+}
+function validAuthorityPreparation(value: AuthorityStatus): boolean {
   if ('preparation' in value && value.preparation !== null && value.preparation !== undefined) {
     const preparation = value.preparation;
     if (typeof preparation !== 'object' || !preparation || value.intent === null ||
@@ -84,12 +99,22 @@ function validAuthority(value: object): value is DurableAuthority {
         !('targets' in preparation) || !Array.isArray(preparation.targets) || preparation.targets.length > 256 ||
         !preparation.targets.every((target: unknown) => typeof target === 'string' && target.length <= 4096)) return false;
   }
+  return true;
+}
+function validAuthorityCandidate(value: AuthorityStatus & { candidate: unknown }): boolean {
   if (value.candidate !== null && (!value.candidate || typeof value.candidate !== 'object' || !validGeneration(value.candidate))) return false;
   if (value.candidate !== null) {
     if (typeof value.candidate !== 'object' || !value.candidate) return false;
     if (value.intent === 'publish' && !['active', 'denied'].includes(String(Reflect.get(value.candidate, 'state')))) return false;
     if (value.intent === 'withdraw' && !['active', 'denied'].includes(String(Reflect.get(value.candidate, 'state')))) return false;
   }
+  return true;
+}
+function validAuthority(value: object): value is DurableAuthority {
+  if (!validAuthorityStatus(value) || !validAuthorityFences(value)) return false;
+  if (!validPreviousPublication(value) || !validAuthorityTransition(value) || !validAuthorityRollback(value)) return false;
+  if (!('candidate' in value) || (value.intent === null && value.candidate !== null)) return false;
+  if (!validAuthorityPreparation(value) || !validAuthorityCandidate(value)) return false;
   return validGeneration(value) && ['host', 'site', 'operation', 'markerSource'].every((key) => {
     if (!(key in value)) return false;
     const entry = Reflect.get(value, key);
@@ -97,7 +122,7 @@ function validAuthority(value: object): value is DurableAuthority {
   });
 }
 
-function validGeneration(value: object): boolean {
+function validGenerationCapture(value: object): boolean {
   if (!('generationFence' in value) || !Number.isSafeInteger(value.generationFence) || Number(value.generationFence) < 0) return false;
   if (!('capture' in value) || !value.capture || typeof value.capture !== 'object' || Array.isArray(value.capture)) return false;
   const captures = Object.entries(value.capture);
@@ -105,24 +130,42 @@ function validGeneration(value: object): boolean {
     !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id) || !item || typeof item !== 'object' ||
     typeof Reflect.get(item, 'operation') !== 'string' || String(Reflect.get(item, 'operation')).length > 1024 ||
     !Number.isSafeInteger(Reflect.get(item, 'sequence')) || Number(Reflect.get(item, 'sequence')) < 0)) return false;
-  if (!('origins' in value) || !Array.isArray(value.origins) || value.origins.length > 100 ||
-      !value.origins.every((origin: unknown) => typeof origin === 'string' && origin.length <= 2048)) return false;
+  return true;
+}
+function validResponseReference(target: unknown, digest: unknown, objectKey: unknown): target is string {
+  if (typeof target !== 'string' || target.length > 4096 || !target.startsWith('/v1/') ||
+      (digest !== null && (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest))) ||
+      (digest === null ? objectKey !== null : typeof objectKey !== 'string' || !/^[A-Za-z0-9_-]{1,128}\/[A-Za-z0-9_-]{1,128}\/\d+\/[a-f0-9]{64}$/.test(objectKey) || !objectKey.endsWith(`/${digest}`))) return false;
+  return true;
+}
+function validResponseVisibility(digest: unknown, reason: unknown, isPrivate: unknown): boolean {
+  return !((reason !== undefined && (digest !== null || (reason !== 'ambiguous_slug' && reason !== 'locale_unavailable'))) ||
+    (isPrivate !== undefined && (digest !== null || typeof isPrivate !== 'boolean')));
+}
+function validGenerationResponse(response: unknown, targets: Set<string>): boolean {
+  if (!response || typeof response !== 'object') return false;
+  const target: unknown = Reflect.get(response, 'target');
+  const digest: unknown = Reflect.get(response, 'digest');
+  const objectKey: unknown = Reflect.get(response, 'objectKey');
+  const reason: unknown = Reflect.get(response, 'reason');
+  const isPrivate: unknown = Reflect.get(response, 'private');
+  if (!validResponseReference(target, digest, objectKey) || !validResponseVisibility(digest, reason, isPrivate) || targets.has(target)) return false;
+  targets.add(target);
+  return true;
+}
+function validGenerationResponses(value: object): boolean {
   if (!('responses' in value) || !Array.isArray(value.responses) || value.responses.length > 256) return false;
   const targets = new Set<string>();
   for (const response of value.responses) {
-    if (!response || typeof response !== 'object') return false;
-    const target: unknown = Reflect.get(response, 'target');
-    const digest: unknown = Reflect.get(response, 'digest');
-    const objectKey: unknown = Reflect.get(response, 'objectKey');
-    const reason: unknown = Reflect.get(response, 'reason');
-    const isPrivate: unknown = Reflect.get(response, 'private');
-    if (typeof target !== 'string' || target.length > 4096 || !target.startsWith('/v1/') ||
-        (digest !== null && (typeof digest !== 'string' || !/^[a-f0-9]{64}$/.test(digest))) ||
-        (digest === null ? objectKey !== null : typeof objectKey !== 'string' || !/^[A-Za-z0-9_-]{1,128}\/[A-Za-z0-9_-]{1,128}\/\d+\/[a-f0-9]{64}$/.test(objectKey) || !objectKey.endsWith(`/${digest}`)) ||
-        (reason !== undefined && (digest !== null || (reason !== 'ambiguous_slug' && reason !== 'locale_unavailable'))) ||
-        (isPrivate !== undefined && (digest !== null || typeof isPrivate !== 'boolean')) || targets.has(target)) return false;
-    targets.add(target);
+    if (!validGenerationResponse(response, targets)) return false;
   }
+  return true;
+}
+function validGeneration(value: object): boolean {
+  if (!validGenerationCapture(value)) return false;
+  if (!('origins' in value) || !Array.isArray(value.origins) || value.origins.length > 100 ||
+      !value.origins.every((origin: unknown) => typeof origin === 'string' && origin.length <= 2048)) return false;
+  if (!validGenerationResponses(value)) return false;
   return ['revision', 'tenantSource', 'policy', 'contract'].every((key) => {
     if (!(key in value)) return false;
     const entry = Reflect.get(value, key);
@@ -139,6 +182,21 @@ function validJsonResponse(bytes: Uint8Array): boolean {
   }
 }
 
+function validBootstrapMarker(value: object, operation: string): boolean {
+  if (!value || typeof value !== 'object' || Reflect.get(value, 'format') !== 1 || Reflect.get(value, 'operation') !== operation ||
+      typeof Reflect.get(value, 'identity') !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(String(Reflect.get(value, 'identity')))) return false;
+  return true;
+}
+
+async function finishNamespaceBootstrap(bucket: DurableBucket, marker: string, operation: string, value: object, current: DurableObjectBody): Promise<boolean> {
+  if (await bucket.put(marker, JSON.stringify({ format: 1, operation, identity: Reflect.get(value, 'identity'), state: 'ready' }), { onlyIf: { etagMatches: current.etag } })) return true;
+  const latest = await bucket.get(marker);
+  if (!latest || latest.size > 4096) return false;
+  const completed: object = await latest.json();
+  return !!completed && typeof completed === 'object' && Reflect.get(completed, 'format') === 1 &&
+    Reflect.get(completed, 'operation') === operation && Reflect.get(completed, 'identity') === Reflect.get(value, 'identity') && Reflect.get(completed, 'state') === 'ready';
+}
+
 export async function bootstrapPublicNamespace(bucket: DurableBucket, prefix: string, operation: string): Promise<boolean> {
   if (!/^[a-zA-Z0-9_-]{1,128}\/$/.test(prefix) || !/^[A-Za-z0-9_-]{1,128}$/.test(operation)) throw new Error('Invalid durable public namespace');
   const marker = `${prefix}bootstrap`;
@@ -149,8 +207,7 @@ export async function bootstrapPublicNamespace(bucket: DurableBucket, prefix: st
   }
   if (!current || current.size > 4096) return false;
   const value: object = await current.json();
-  if (!value || typeof value !== 'object' || Reflect.get(value, 'format') !== 1 || Reflect.get(value, 'operation') !== operation ||
-      typeof Reflect.get(value, 'identity') !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(String(Reflect.get(value, 'identity')))) return false;
+  if (!validBootstrapMarker(value, operation)) return false;
   if (Reflect.get(value, 'state') === 'ready') return true;
   if (Reflect.get(value, 'state') !== 'checking') return false;
   let cursor: string | undefined;
@@ -159,12 +216,13 @@ export async function bootstrapPublicNamespace(bucket: DurableBucket, prefix: st
     if (page.objects.some((entry) => entry.key !== marker)) return false;
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
-  if (await bucket.put(marker, JSON.stringify({ format: 1, operation, identity: Reflect.get(value, 'identity'), state: 'ready' }), { onlyIf: { etagMatches: current.etag } })) return true;
-  const latest = await bucket.get(marker);
-  if (!latest || latest.size > 4096) return false;
-  const completed: object = await latest.json();
-  return !!completed && typeof completed === 'object' && Reflect.get(completed, 'format') === 1 &&
-    Reflect.get(completed, 'operation') === operation && Reflect.get(completed, 'identity') === Reflect.get(value, 'identity') && Reflect.get(completed, 'state') === 'ready';
+  return finishNamespaceBootstrap(bucket, marker, operation, value, current);
+}
+
+function readyNamespaceIdentity(value: object): string | null {
+  if (!value || typeof value !== 'object' || Reflect.get(value, 'format') !== 1 || Reflect.get(value, 'state') !== 'ready') return null;
+  const instance: unknown = Reflect.get(value, 'identity');
+  return typeof instance === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(instance) ? instance : null;
 }
 
 export async function readPublicNamespaceIdentity(bucket: DurableBucket, prefix: string): Promise<string | null> {
@@ -172,9 +230,7 @@ export async function readPublicNamespaceIdentity(bucket: DurableBucket, prefix:
   const marker = await bucket.get(`${prefix}bootstrap`);
   if (!marker || marker.size > 4096) return null;
   const value: object = await marker.json();
-  if (!value || typeof value !== 'object' || Reflect.get(value, 'format') !== 1 || Reflect.get(value, 'state') !== 'ready') return null;
-  const instance: unknown = Reflect.get(value, 'identity');
-  return typeof instance === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(instance) ? instance : null;
+  return readyNamespaceIdentity(value);
 }
 async function namespaceReady(bucket: DurableBucket, prefix: string): Promise<boolean> { return (await readPublicNamespaceIdentity(bucket, prefix)) !== null; }
 
@@ -196,9 +252,7 @@ export function createPublicReadViews(read: (key: string, maxBytes: number) => P
     const marker = await read(`${prefix}bootstrap`, 4096);
     if (!marker || marker.bytes.byteLength > 4096) return null;
     const value = json(marker.bytes);
-    if (!value || typeof value !== 'object' || Reflect.get(value, 'format') !== 1 || Reflect.get(value, 'state') !== 'ready') return null;
-    const identity: unknown = Reflect.get(value, 'identity');
-    return typeof identity === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(identity) ? identity : null;
+    return readyNamespaceIdentity(value);
   };
   const ready = async () => (await namespaceIdentity()) !== null;
   return {
@@ -338,15 +392,23 @@ export async function attachPublicGeneration(
   return attached;
 }
 
-export async function savePublicPreparation(store: ReturnType<typeof createDurablePublicStore>, reservation: AuthorityRecord, generation: PublicGeneration, targets: string[]): Promise<AuthorityRecord | null> {
-  if (reservation.value.intent === null || reservation.value.candidate !== null || !validGeneration(generation) || generation.generationFence !== reservation.value.markerFence ||
-      targets.length > 256 || targets.some((target) => !target.startsWith('/v1/') || target.length > 4096) || new Set(targets).size !== targets.length || generation.responses.some((response, index) => response.target !== targets[index])) return null;
-  const prior = reservation.value.preparation;
-  if (generation.responses.length > (prior?.generation.responses.length ?? 0) + 1) return null;
+function validPreparationTargets(generation: PublicGeneration, targets: string[]): boolean {
+  return !(targets.length > 256 || targets.some((target) => !target.startsWith('/v1/') || target.length > 4096) || new Set(targets).size !== targets.length || generation.responses.some((response, index) => response.target !== targets[index]));
+}
+function validPreparationProgress(generation: PublicGeneration, targets: string[], prior: DurableAuthority['preparation']): boolean {
+  if (generation.responses.length > (prior?.generation.responses.length ?? 0) + 1) return false;
   if (prior && (JSON.stringify(prior.targets) !== JSON.stringify(targets) || generation.revision !== prior.generation.revision || generation.generationFence !== prior.generation.generationFence || JSON.stringify(Object.entries(generation.capture).sort()) !== JSON.stringify(Object.entries(prior.generation.capture).sort()) ||
       generation.tenantSource !== prior.generation.tenantSource || generation.policy !== prior.generation.policy || generation.contract !== prior.generation.contract ||
       generation.state !== prior.generation.state || JSON.stringify(generation.origins) !== JSON.stringify(prior.generation.origins) || generation.responses.length < prior.generation.responses.length ||
-      JSON.stringify(generation.responses.slice(0, prior.generation.responses.length)) !== JSON.stringify(prior.generation.responses))) return null;
+      JSON.stringify(generation.responses.slice(0, prior.generation.responses.length)) !== JSON.stringify(prior.generation.responses))) return false;
+  return true;
+}
+
+export async function savePublicPreparation(store: ReturnType<typeof createDurablePublicStore>, reservation: AuthorityRecord, generation: PublicGeneration, targets: string[]): Promise<AuthorityRecord | null> {
+  if (reservation.value.intent === null || reservation.value.candidate !== null || !validGeneration(generation) || generation.generationFence !== reservation.value.markerFence ||
+      !validPreparationTargets(generation, targets)) return null;
+  const prior = reservation.value.preparation;
+  if (!validPreparationProgress(generation, targets, prior)) return null;
   const value = { ...reservation.value, preparation: { generation, targets } };
   if (!await store.compareAndSetAuthority(value, reservation.etag)) return null;
   return store.readAuthority(value.host);
@@ -388,6 +450,14 @@ export async function recoverPublicMutation(
   return current;
 }
 
+function readyAuthorityTargets(authority: AuthorityRecord, targets: string[]): boolean {
+  const expected = new Set(targets);
+  if (expected.size !== targets.length || authority.value.responses.length !== expected.size ||
+      authority.value.responses.some((response) => !expected.has(response.target))) return false;
+  return true;
+}
+
+
 export async function publicHostReady(
   store: Pick<ReturnType<typeof createDurablePublicStore>, 'readAuthority' | 'readResponse'>,
   fences: Pick<ReturnType<typeof createPublicSiteFence>, 'read'>,
@@ -400,9 +470,7 @@ export async function publicHostReady(
     const authority = await store.readAuthority(host);
     if (!authority || authority.value.state !== 'active' || authority.value.intent !== null ||
         !await verifyIdentity(authority.value)) return false;
-    const expected = new Set(targets);
-    if (expected.size !== targets.length || authority.value.responses.length !== expected.size ||
-        authority.value.responses.some((response) => !expected.has(response.target))) return false;
+    if (!readyAuthorityTargets(authority, targets)) return false;
     const fence = await fences.read(authority.value.site);
     if (!fence || fence.value.state !== 'idle' || fence.value.retirement !== null || fence.value.intents.length !== 0 || !fence.value.hosts.includes(host)) return false;
     for (const response of authority.value.responses) {
@@ -454,47 +522,109 @@ export type PublicSiteFence = {
 export type PublicSiteIntent = { host: string; operation: string; markerSource: string; markerFence: number; command?: { keyHash: string; claimHash: string } | null };
 export type PublicSiteFenceRecord = { value: PublicSiteFence; etag: string };
 
-function validSiteFence(value: object): value is PublicSiteFence {
-  if (!('site' in value) || typeof value.site !== 'string') return false;
+type FenceLinks = { site: string; knownHosts: unknown[]; knownPins: unknown[] };
+function fenceLinks(value: object): FenceLinks | null {
+  if (!('site' in value) || typeof value.site !== 'string') return null;
   const site = value.site;
   if (!('hosts' in value) || !Array.isArray(value.hosts) || !('pins' in value) || !Array.isArray(value.pins) ||
-      !('hostPins' in value) || !value.hostPins || typeof value.hostPins !== 'object' || Array.isArray(value.hostPins)) return false;
+      !('hostPins' in value) || !value.hostPins || typeof value.hostPins !== 'object' || Array.isArray(value.hostPins)) return null;
   const knownHosts = value.hosts;
   const knownPins = value.pins;
   const hostPins = Object.entries(value.hostPins);
-  if (hostPins.some(([host, pins]) => !knownHosts.includes(host) || !Array.isArray(pins))) return false;
+  if (hostPins.some(([host, pins]) => !knownHosts.includes(host) || !Array.isArray(pins))) return null;
   const allPins = new Set(hostPins.flatMap(([, pins]) => Array.isArray(pins) ? pins : []));
-  if (allPins.size !== knownPins.length || knownPins.some((pin: unknown) => !allPins.has(pin))) return false;
-  if (!('intents' in value) || !Array.isArray(value.intents) || value.intents.length > 1024) return false;
+  if (allPins.size !== knownPins.length || knownPins.some((pin: unknown) => !allPins.has(pin))) return null;
+  return { site, knownHosts, knownPins };
+}
+function validFenceRetirement(value: object): boolean {
   if (!('retirement' in value) || (value.retirement !== null && (!value.retirement || typeof value.retirement !== 'object' ||
       typeof Reflect.get(value.retirement, 'operation') !== 'string' || !Reflect.get(value.retirement, 'operation') || String(Reflect.get(value.retirement, 'operation')).length > 1024 ||
       typeof Reflect.get(value.retirement, 'markerSource') !== 'string' || !Reflect.get(value.retirement, 'markerSource') || String(Reflect.get(value.retirement, 'markerSource')).length > 2048))) return false;
+  return true;
+}
+function validSiteIntent(intent: unknown, knownHosts: readonly unknown[], intentHosts: Set<string>): boolean {
+  if (!intent || typeof intent !== 'object') return false;
+  const host: unknown = Reflect.get(intent, 'host');
+  const operation: unknown = Reflect.get(intent, 'operation');
+  const markerSource: unknown = Reflect.get(intent, 'markerSource');
+  const markerFence: unknown = Reflect.get(intent, 'markerFence');
+  const command: unknown = Reflect.get(intent, 'command');
+  if (typeof host !== 'string' || !knownHosts.includes(host) || intentHosts.has(host) || typeof operation !== 'string' || !operation || operation.length > 1024 ||
+      typeof markerSource !== 'string' || !markerSource || markerSource.length > 2048 || typeof markerFence !== 'number' || !Number.isSafeInteger(markerFence) || markerFence < 1 ||
+      !validCommand(command)) return false;
+  intentHosts.add(host);
+  return true;
+}
+function validFenceLifecycle(value: object, knownHosts: readonly unknown[]): boolean {
+  if (!('intents' in value) || !Array.isArray(value.intents) || value.intents.length > 1024) return false;
+  if (!validFenceRetirement(value)) return false;
   const intentHosts = new Set<string>();
   for (const intent of value.intents) {
-    if (!intent || typeof intent !== 'object') return false;
-    const host: unknown = Reflect.get(intent, 'host');
-    const operation: unknown = Reflect.get(intent, 'operation');
-    const markerSource: unknown = Reflect.get(intent, 'markerSource');
-    const markerFence: unknown = Reflect.get(intent, 'markerFence');
-    const command: unknown = Reflect.get(intent, 'command');
-    if (typeof host !== 'string' || !knownHosts.includes(host) || intentHosts.has(host) || typeof operation !== 'string' || !operation || operation.length > 1024 ||
-        typeof markerSource !== 'string' || !markerSource || markerSource.length > 2048 || typeof markerFence !== 'number' || !Number.isSafeInteger(markerFence) || markerFence < 1 ||
-        (command !== undefined && command !== null && (typeof command !== 'object' || !/^[a-f0-9]{64}$/.test(String(Reflect.get(command, 'keyHash'))) || !/^[a-f0-9]{64}$/.test(String(Reflect.get(command, 'claimHash')))))) return false;
-    intentHosts.add(host);
+    if (!validSiteIntent(intent, knownHosts, intentHosts)) return false;
   }
+  return true;
+}
+function validFenceIdentity(value: object): boolean {
   return 'format' in value && value.format === 1 && 'site' in value && typeof value.site === 'string' && value.site.length > 0 && value.site.length <= 1024 &&
     'fence' in value && Number.isSafeInteger(value.fence) && Number(value.fence) > 0 &&
-    'state' in value && (value.state === 'held' || value.state === 'idle') &&
-    'operation' in value && typeof value.operation === 'string' && value.operation.length > 0 && value.operation.length <= 1024 &&
-    'owner' in value && typeof value.owner === 'string' && value.owner.length > 0 && value.owner.length <= 1024 &&
-    'hosts' in value && Array.isArray(value.hosts) && value.hosts.length <= 1024 && value.hosts.every((host: unknown) => typeof host === 'string' && host.length > 0 && host.length <= 253) &&
+    'state' in value && (value.state === 'held' || value.state === 'idle');
+}
+function validFenceOwnership(value: object): boolean {
+  return 'operation' in value && typeof value.operation === 'string' && value.operation.length > 0 && value.operation.length <= 1024 &&
+    'owner' in value && typeof value.owner === 'string' && value.owner.length > 0 && value.owner.length <= 1024;
+}
+function validFenceCollections(value: object, site: string, knownPins: readonly unknown[]): boolean {
+  return 'hosts' in value && Array.isArray(value.hosts) && value.hosts.length <= 1024 && value.hosts.every((host: unknown) => typeof host === 'string' && host.length > 0 && host.length <= 253) &&
     'pins' in value && Array.isArray(value.pins) && value.pins.length <= 4096 && value.pins.every((pin: unknown) => typeof pin === 'string' && /^[A-Za-z0-9_-]{1,128}\/[A-Za-z0-9_-]{1,128}\/\d+\/[a-f0-9]{64}$/.test(pin) && pin.startsWith(`${site}/`)) &&
-    'hostPins' in value && !!value.hostPins && typeof value.hostPins === 'object' && !Array.isArray(value.hostPins) && Object.entries(value.hostPins).length <= 1024 && Object.entries(value.hostPins).every(([host, pins]) => host.length > 0 && host.length <= 253 && Array.isArray(pins) && pins.every((pin: unknown) => typeof pin === 'string' && knownPins.includes(pin))) &&
-    'gcCursor' in value && (value.gcCursor === null || (typeof value.gcCursor === 'string' && value.gcCursor.length <= 4096)) &&
+    'hostPins' in value && !!value.hostPins && typeof value.hostPins === 'object' && !Array.isArray(value.hostPins) && Object.entries(value.hostPins).length <= 1024 && Object.entries(value.hostPins).every(([host, pins]) => host.length > 0 && host.length <= 253 && Array.isArray(pins) && pins.every((pin: unknown) => typeof pin === 'string' && knownPins.includes(pin)));
+}
+function validFenceGc(value: object, site: string): boolean {
+  return 'gcCursor' in value && (value.gcCursor === null || (typeof value.gcCursor === 'string' && value.gcCursor.length <= 4096)) &&
     'gcPlan' in value && (value.gcPlan === null || (Array.isArray(value.gcPlan) && value.gcPlan.length <= 32 && value.gcPlan.every((key: unknown) => typeof key === 'string' && key.startsWith(`${site}/`) && /^[A-Za-z0-9_-]{1,128}\/[A-Za-z0-9_-]{1,128}\/\d+\/[a-f0-9]{64}$/.test(key)))) &&
     'gcDone' in value && typeof value.gcDone === 'boolean' &&
     'kind' in value && (value.kind === 'writer' || value.kind === 'gc');
 }
+function validSiteFence(value: object): value is PublicSiteFence {
+  const links = fenceLinks(value);
+  if (!links || !validFenceLifecycle(value, links.knownHosts)) return false;
+  return validFenceIdentity(value) && validFenceOwnership(value) && validFenceCollections(value, links.site, links.knownPins) && validFenceGc(value, links.site);
+}
+
+function generationReservationReady(record: PublicSiteFenceRecord, generation: PublicGeneration, authority: AuthorityRecord): boolean {
+  if (record.value.state !== 'held' || record.value.kind !== 'writer' || record.value.retirement !== null || !validGeneration(generation)) return false;
+  if (authority.value.site !== record.value.site || !record.value.hosts.includes(authority.value.host)) return false;
+  return true;
+}
+
+function generationPinPlan(record: PublicSiteFenceRecord, generation: PublicGeneration, authority: AuthorityRecord): { pins: string[]; hostPins: Record<string, string[]> } | null {
+  const retained = [generation, ...authority.value.rollback, ...(authority.value.previousState === 'active' || authority.value.state === 'active' ? [authority.value] : [])];
+  const references = retained.flatMap((entry) => entry.responses.flatMap((response) => response.objectKey === null ? [] : [response.objectKey]));
+  if (references.some((reference) => !reference.startsWith(`${record.value.site}/`))) return null;
+  const hostPins = { ...record.value.hostPins, [authority.value.host]: [...new Set(references)].sort() };
+  const pins = [...new Set(Object.values(hostPins).flat())].sort();
+  if (pins.length > 4096) return null;
+  return { pins, hostPins };
+}
+
+function matchingFenceOwner(held: PublicSiteFenceRecord | null, value: PublicSiteFence): PublicSiteFenceRecord | null {
+  return held?.value.owner === value.owner && held.value.operation === value.operation && held.value.fence === value.fence ? held : null;
+}
+
+function rollbackReservationReady(record: PublicSiteFenceRecord, authority: AuthorityRecord): boolean {
+  if (record.value.state !== 'held' || record.value.kind !== 'writer' || authority.value.site !== record.value.site ||
+      !record.value.hosts.includes(authority.value.host) || authority.value.intent !== null || authority.value.state !== 'active') return false;
+  return true;
+}
+
+function sameRollbackResponses(authority: AuthorityRecord, generation: PublicGeneration): boolean {
+  const current = new Map(authority.value.responses.map((response) => [response.target, response]));
+  if (current.size !== generation.responses.length || generation.responses.some((response) => {
+    const other = current.get(response.target);
+    return !other || other.digest !== response.digest || other.reason !== response.reason || Boolean(other.private) !== Boolean(response.private);
+  })) return false;
+  return true;
+}
+
 
 export function createPublicSiteFence(bucket: DurableBucket, prefix: string) {
   if (!/^[a-zA-Z0-9_-]{1,128}\/$/.test(prefix)) throw new Error('Invalid durable public prefix');
@@ -510,6 +640,21 @@ export function createPublicSiteFence(bucket: DurableBucket, prefix: string) {
   const put = async (value: PublicSiteFence, etag: string | null): Promise<boolean> => {
     if (!validSiteFence(value)) throw new Error('Invalid public site fence');
     return (await bucket.put(key(value.site), JSON.stringify(value), { onlyIf: etag === null ? { etagDoesNotMatch: '*' } : { etagMatches: etag } })) !== null;
+  };
+  const replace = async (value: PublicSiteFence, etag: string): Promise<PublicSiteFenceRecord | null> => {
+    if (!await put(value, etag)) return null;
+    return read(value.site);
+  };
+  const replaceAuthorityIntent = async (record: PublicSiteFenceRecord, intent: PublicSiteIntent, authority: AuthorityRecord, mode: 'settle' | 'cancel'): Promise<PublicSiteFenceRecord | null> => {
+    const actual = await bucket.get(`${prefix}authority/${encodeURIComponent(intent.host)}`);
+    if (!actual || actual.etag !== authority.etag) return null;
+    if (mode === 'settle') {
+      const value = { ...record.value, intents: record.value.intents.filter((item) => item.host !== intent.host) };
+      return replace(value, record.etag);
+    }
+    const restored = authority.value.intent === 'publish' ? [{ host: intent.host, operation: authority.value.operation, markerSource: authority.value.markerSource, markerFence: authority.value.markerFence, command: authority.value.command ?? null }] : [];
+    const value = { ...record.value, intents: [...record.value.intents.filter((item) => item.host !== intent.host), ...restored] };
+    return replace(value, record.etag);
   };
   return {
     read,
@@ -532,20 +677,18 @@ export function createPublicSiteFence(bucket: DurableBucket, prefix: string) {
       const value = { ...record.value, hosts: combined };
       if (!await put(value, record.etag)) return null;
       const held = await read(value.site);
-      return held?.value.owner === value.owner && held.value.operation === value.operation && held.value.fence === value.fence ? held : null;
+      return matchingFenceOwner(held, value);
     },
     async sealRetirement(record: PublicSiteFenceRecord, proof: { operation: string; markerSource: string }): Promise<PublicSiteFenceRecord | null> {
       if (record.value.state !== 'held' || record.value.kind !== 'writer' || record.value.operation !== proof.operation || !proof.markerSource ||
           record.value.intents.length || record.value.pins.length) return null;
       const value = { ...record.value, retirement: proof };
-      if (!await put(value, record.etag)) return null;
-      return read(value.site);
+      return replace(value, record.etag);
     },
     async clearRetirement(record: PublicSiteFenceRecord): Promise<PublicSiteFenceRecord | null> {
       if (record.value.state !== 'held' || record.value.kind !== 'writer' || !record.value.retirement || record.value.operation === record.value.retirement.operation) return null;
       const value = { ...record.value, retirement: null };
-      if (!await put(value, record.etag)) return null;
-      return read(value.site);
+      return replace(value, record.etag);
     },
     async registerIntent(record: PublicSiteFenceRecord, intent: PublicSiteIntent, prior?: AuthorityRecord): Promise<PublicSiteFenceRecord | null> {
       if (record.value.state !== 'held' || record.value.kind !== 'writer' || record.value.retirement !== null || !record.value.hosts.includes(intent.host) || intent.operation !== record.value.operation) return null;
@@ -558,18 +701,13 @@ export function createPublicSiteFence(bucket: DurableBucket, prefix: string) {
         if (!actual || actual.etag !== prior.etag) return null;
       }
       const value = { ...record.value, intents: [...record.value.intents.filter((item) => item.host !== intent.host), intent] };
-      if (!await put(value, record.etag)) return null;
-      return read(value.site);
+      return replace(value, record.etag);
     },
     async settleIntent(record: PublicSiteFenceRecord, intent: PublicSiteIntent, authority: AuthorityRecord): Promise<PublicSiteFenceRecord | null> {
       if (record.value.state !== 'held' || record.value.kind !== 'writer' || authority.value.site !== record.value.site || authority.value.host !== intent.host ||
           authority.value.operation !== intent.operation || authority.value.markerFence !== intent.markerFence || authority.value.markerSource !== intent.markerSource || authority.value.intent !== null ||
           !record.value.intents.some((item) => JSON.stringify(item) === JSON.stringify(intent))) return null;
-      const actual = await bucket.get(`${prefix}authority/${encodeURIComponent(intent.host)}`);
-      if (!actual || actual.etag !== authority.etag) return null;
-      const value = { ...record.value, intents: record.value.intents.filter((item) => item.host !== intent.host) };
-      if (!await put(value, record.etag)) return null;
-      return read(value.site);
+      return replaceAuthorityIntent(record, intent, authority, 'settle');
     },
     // The caller must first prove the unique D1 cancellation cannot later commit.
     async cancelIntent(record: PublicSiteFenceRecord, intent: PublicSiteIntent, authority: AuthorityRecord): Promise<PublicSiteFenceRecord | null> {
@@ -578,16 +716,10 @@ export function createPublicSiteFence(bucket: DurableBucket, prefix: string) {
           authority.value.fence < intent.markerFence ||
           !(authority.value.intent === null || (authority.value.intent === 'publish' && authority.value.markerFence < intent.markerFence)) ||
           !record.value.intents.some((item) => JSON.stringify(item) === JSON.stringify(intent))) return null;
-      const actual = await bucket.get(`${prefix}authority/${encodeURIComponent(intent.host)}`);
-      if (!actual || actual.etag !== authority.etag) return null;
-      const restored = authority.value.intent === 'publish' ? [{ host: intent.host, operation: authority.value.operation, markerSource: authority.value.markerSource, markerFence: authority.value.markerFence, command: authority.value.command ?? null }] : [];
-      const value = { ...record.value, intents: [...record.value.intents.filter((item) => item.host !== intent.host), ...restored] };
-      if (!await put(value, record.etag)) return null;
-      return read(value.site);
+      return replaceAuthorityIntent(record, intent, authority, 'cancel');
     },
     async registerGeneration(record: PublicSiteFenceRecord, generation: PublicGeneration, authority: AuthorityRecord): Promise<PublicSiteFenceRecord | null> {
-      if (record.value.state !== 'held' || record.value.kind !== 'writer' || record.value.retirement !== null || !validGeneration(generation)) return null;
-      if (authority.value.site !== record.value.site || !record.value.hosts.includes(authority.value.host)) return null;
+      if (!generationReservationReady(record, generation, authority)) return null;
       const actual = await bucket.get(`${prefix}authority/${encodeURIComponent(authority.value.host)}`);
       if (!actual || actual.etag !== authority.etag) return null;
       for (const response of generation.responses) {
@@ -596,16 +728,13 @@ export function createPublicSiteFence(bucket: DurableBucket, prefix: string) {
         if (Number(parts[2]) !== record.value.fence && !record.value.pins.includes(response.objectKey)) return null;
         if (!record.value.pins.includes(response.objectKey) && !await bucket.head(`${prefix}responses/${response.objectKey}`)) return null;
       }
-      const retained = [generation, ...authority.value.rollback, ...(authority.value.previousState === 'active' || authority.value.state === 'active' ? [authority.value] : [])];
-      const references = retained.flatMap((entry) => entry.responses.flatMap((response) => response.objectKey === null ? [] : [response.objectKey]));
-      if (references.some((reference) => !reference.startsWith(`${record.value.site}/`))) return null;
-      const hostPins = { ...record.value.hostPins, [authority.value.host]: [...new Set(references)].sort() };
-      const pins = [...new Set(Object.values(hostPins).flat())].sort();
-      if (pins.length > 4096) return null;
+      const plan = generationPinPlan(record, generation, authority);
+      if (!plan) return null;
+      const { pins, hostPins } = plan;
       const value = { ...record.value, pins, hostPins };
       if (!await put(value, record.etag)) return null;
       const held = await read(value.site);
-      return held?.value.owner === value.owner && held.value.operation === value.operation && held.value.fence === value.fence ? held : null;
+      return matchingFenceOwner(held, value);
     },
     async retireHost(record: PublicSiteFenceRecord, host: string, prior: { value: Pick<DurableAuthority, 'host' | 'site' | 'fence' | 'state' | 'intent'> }, next: AuthorityRecord): Promise<PublicSiteFenceRecord | null> {
       if (record.value.state !== 'held' || record.value.kind !== 'writer' || prior.value.site !== record.value.site ||
@@ -621,21 +750,15 @@ export function createPublicSiteFence(bucket: DurableBucket, prefix: string) {
       delete hostPins[host];
       const pins = [...new Set(Object.values(hostPins).flat())].sort();
       const value = { ...record.value, hostPins, pins };
-      if (!await put(value, record.etag)) return null;
-      return read(value.site);
+      return replace(value, record.etag);
     },
     async revalidateRollback(record: PublicSiteFenceRecord, authority: AuthorityRecord, revision: string, expected: Pick<PublicGeneration, 'tenantSource' | 'policy' | 'contract'>, guard: (generation: PublicGeneration) => Promise<boolean>): Promise<PublicGeneration | null> {
-      if (record.value.state !== 'held' || record.value.kind !== 'writer' || authority.value.site !== record.value.site ||
-          !record.value.hosts.includes(authority.value.host) || authority.value.intent !== null || authority.value.state !== 'active') return null;
+      if (!rollbackReservationReady(record, authority)) return null;
       const actual = await bucket.get(`${prefix}authority/${encodeURIComponent(authority.value.host)}`);
       if (!actual || actual.etag !== authority.etag) return null;
       const generation = authority.value.rollback.find((item) => item.revision === revision);
       if (!generation || generation.tenantSource !== expected.tenantSource || generation.policy !== expected.policy || generation.contract !== expected.contract || !await guard(generation)) return null;
-      const current = new Map(authority.value.responses.map((response) => [response.target, response]));
-      if (current.size !== generation.responses.length || generation.responses.some((response) => {
-        const other = current.get(response.target);
-        return !other || other.digest !== response.digest || other.reason !== response.reason || Boolean(other.private) !== Boolean(response.private);
-      })) return null;
+      if (!sameRollbackResponses(authority, generation)) return null;
       for (const response of generation.responses) {
         if (!response.objectKey) continue;
         if (!record.value.pins.includes(response.objectKey) || !await bucket.head(`${prefix}responses/${response.objectKey}`)) return null;
@@ -670,15 +793,13 @@ export function createPublicSiteFence(bucket: DurableBucket, prefix: string) {
           objectFence < record.value.fence && !pins.has(objectKey);
       });
       const value = { ...record.value, gcPlan: plan, gcCursor: page.truncated ? page.cursor : null, gcDone: !page.truncated };
-      if (!await put(value, record.etag)) return null;
-      return read(value.site);
+      return replace(value, record.etag);
     },
     async applyGcPage(record: PublicSiteFenceRecord): Promise<PublicSiteFenceRecord | null> {
       if (record.value.state !== 'held' || record.value.kind !== 'gc' || record.value.gcPlan === null) return null;
       for (const objectKey of record.value.gcPlan) await bucket.delete(`${prefix}responses/${objectKey}`);
       const value = { ...record.value, gcPlan: null };
-      if (!await put(value, record.etag)) return null;
-      return read(value.site);
+      return replace(value, record.etag);
     },
     async release(record: PublicSiteFenceRecord): Promise<boolean> {
       if (record.value.state !== 'held' || (record.value.kind === 'gc' && (record.value.gcPlan !== null || !record.value.gcDone))) return false;

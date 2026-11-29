@@ -1,4 +1,4 @@
-import type { BeginWriteRequest, CacheStore, EndWriteRequest, InspectFencesRequest, ReadRequest, ReleaseRequest, WriteRequest, WriteResult } from '../core/types';
+import type { BeginWriteRequest, CacheStore, EndWriteRequest, InspectFencesRequest, ReadRequest, ReadResponse, ReleaseRequest, WriteRequest, WriteResult } from '../core/types';
 import { MAX_COORDINATOR_GENERATION_LENGTH, MAX_LEASE_MS, MAX_LOCK_MS, MAX_TTL_MS, MAX_VALUE_BYTES } from '../core/limits';
 
 export type CacheRecord = { key: string; value: string; expiresAt: number };
@@ -18,6 +18,9 @@ type Lease = { token: string; expires: number };
 type Fence = { epoch: number; leases: Lease[] };
 type Lock = { token: string; expires: number; acquired: number; kind: 'fill' | 'refresh'; gc: number };
 type Entry = { value: string; snapshot: Record<string, number>; softExpires: number; expires: number; bytes: number; gc: number };
+type ReadContext = {
+  lock: Lock | null; time: number; current: Record<string, number>; liveLock: boolean; held: boolean; changed: boolean;
+};
 const MAX_FENCES = 100_000;
 const MAX_ENTRIES = 100_000;
 const MAX_LOCKS = 100_000;
@@ -139,9 +142,36 @@ export function createYandexCacheStore(database: CacheDatabase, options: { maxSt
       await tx.put('fence', { key: name, value: JSON.stringify(fence), expiresAt: time + RETAIN_FENCE_MS });
     }
   }
+  async function acquireReadLock(tx: CacheTransaction, meta: Meta, lock: Lock | null, request: ReadRequest, time: number, kind: Lock['kind']): Promise<string> {
+    if (!lock) { if (meta.locks >= MAX_LOCKS) await sweep(tx, meta, time); if (meta.locks >= MAX_LOCKS) throw new Error('Cache lock capacity exceeded'); meta.locks++; }
+    const nextLock: Lock = { token: token(), expires: time + duration(request.lockMs, MAX_LOCK_MS), acquired: time, kind, gc: meta.gc };
+    await tx.put('lock', { key: request.key, value: JSON.stringify(nextLock), expiresAt: nextLock.expires }); return nextLock.token;
+  }
+
   const validSnapshot = (snapshot: unknown): snapshot is Record<string, number> => !!snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) &&
     Object.keys(snapshot).length <= MAX_REQUEST_FENCES && Object.keys(snapshot).every(name => validString(name, 512)) && Object.values(snapshot).every(value => Number.isSafeInteger(value) && value >= 0);
   const matches = (snapshot: Record<string, number>, values: Map<string, Fence>) => Object.keys(snapshot).length > 0 && Object.entries(snapshot).every(([name, epoch]) => (values.get(name)?.epoch ?? 0) === epoch);
+  async function finishReadMiss(tx: CacheTransaction, meta: Meta, request: ReadRequest, entry: Entry | null, context: ReadContext): Promise<ReadResponse> {
+    const { lock, time, current, liveLock, held, changed } = context;
+    if (entry && request.rejectValue === entry.value && liveLock) {
+      if (changed) await saveMeta(tx, meta);
+      return { kind: 'miss' as const, epochs: current, pending: held, lockToken: null, lockHeldForMs: lock ? Math.max(0, time - lock.acquired) : null };
+    }
+    if (entry) { await tx.delete('entry', request.key); meta.entries--; meta.bytes = Math.max(0, meta.bytes - entry.bytes); }
+    const fillHeld = liveLock && lock?.kind !== 'refresh';
+    const lockToken = held || fillHeld ? null : await acquireReadLock(tx, meta, lock, request, time, 'fill');
+    await saveMeta(tx, meta);
+    return { kind: 'miss' as const, epochs: current, pending: held, lockToken, lockHeldForMs: fillHeld && lock ? Math.max(0, time - lock.acquired) : null };
+  }
+  async function finishReadHit(tx: CacheTransaction, meta: Meta, request: ReadRequest, entry: Entry, context: ReadContext): Promise<ReadResponse> {
+    const { lock, time, current, liveLock, held, changed } = context;
+    const refreshToken = request.refresh && time >= entry.softExpires && !liveLock && !held ? await acquireReadLock(tx, meta, lock, request, time, 'refresh') : null;
+    if (changed || refreshToken !== null) await saveMeta(tx, meta);
+    return { kind: 'hit' as const, value: entry.value, epochs: current, freshUntil: Math.min(entry.softExpires, entry.expires), refreshToken };
+  }
+  function readableEntry(entry: Entry | null, held: boolean, meta: Meta, time: number, values: Map<string, Fence>, request: ReadRequest): boolean {
+    return !held && entry !== null && entry.expires > time && entry.gc === meta.gc && validSnapshot(entry.snapshot) && matches(entry.snapshot, values) && entry.value !== request.rejectValue;
+  }
   return {
     async inspectFences(request: InspectFencesRequest) {
       assert(validFences(request.fences) && validGeneration(request.generation));
@@ -170,25 +200,10 @@ export function createYandexCacheStore(database: CacheDatabase, options: { maxSt
         const current = epochs(request.fences, values);
         const liveLock = !!lock && lock.expires > time;
         const held = pending(values, time);
-        const acquire = async (kind: Lock['kind']) => {
-          if (!lock) { if (meta.locks >= MAX_LOCKS) await sweep(tx, meta, time); if (meta.locks >= MAX_LOCKS) throw new Error('Cache lock capacity exceeded'); meta.locks++; }
-          const nextLock: Lock = { token: token(), expires: time + duration(request.lockMs, MAX_LOCK_MS), acquired: time, kind, gc: meta.gc };
-          await tx.put('lock', { key: request.key, value: JSON.stringify(nextLock), expiresAt: nextLock.expires }); return nextLock.token;
-        };
-        if (!held && entry && entry.expires > time && entry.gc === meta.gc && validSnapshot(entry.snapshot) && matches(entry.snapshot, values) && entry.value !== request.rejectValue) {
-          const refreshToken = request.refresh && time >= entry.softExpires && !liveLock && !held ? await acquire('refresh') : null;
-          if (changed || refreshToken !== null) await saveMeta(tx, meta);
-          return { kind: 'hit' as const, value: entry.value, epochs: current, freshUntil: Math.min(entry.softExpires, entry.expires), refreshToken };
+        if (entry && readableEntry(entry, held, meta, time, values, request)) {
+          return finishReadHit(tx, meta, request, entry, { lock, time, current, liveLock, held, changed });
         }
-        if (entry && request.rejectValue === entry.value && liveLock) {
-          if (changed) await saveMeta(tx, meta);
-          return { kind: 'miss' as const, epochs: current, pending: held, lockToken: null, lockHeldForMs: lock ? Math.max(0, time - lock.acquired) : null };
-        }
-        if (entry) { await tx.delete('entry', request.key); meta.entries--; meta.bytes = Math.max(0, meta.bytes - entry.bytes); }
-        const fillHeld = liveLock && lock?.kind !== 'refresh';
-        const lockToken = held || fillHeld ? null : await acquire('fill');
-        await saveMeta(tx, meta);
-        return { kind: 'miss' as const, epochs: current, pending: held, lockToken, lockHeldForMs: fillHeld && lock ? Math.max(0, time - lock.acquired) : null };
+        return finishReadMiss(tx, meta, request, entry, { lock, time, current, liveLock, held, changed });
       });
     },
     async release(request: ReleaseRequest) {

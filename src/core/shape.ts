@@ -2,7 +2,7 @@ import type { CacheExtensionOptions, CacheShape, ResolvedShape } from "./types";
 
 import { MAX_SHAPE_TTL_SECONDS } from "./limits";
 
-export const DEFAULT_SHAPE: ResolvedShape = { freshTtlSeconds: 3600, negativeTtlSeconds: 600, softTtlRatio: 0.8 };
+const DEFAULT_SHAPE: ResolvedShape = { freshTtlSeconds: 3600, negativeTtlSeconds: 600, softTtlRatio: 0.8 };
 
 function validate(label: string, shape: CacheShape | undefined): void {
   if (!shape) return;

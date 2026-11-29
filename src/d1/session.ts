@@ -94,76 +94,148 @@ function dropUnresumedAdmissions(scope: AdmissionGate, id: string, now: number):
     lease.onAbandon?.();
   }
 }
+function isReentrantAdmission(active: AdmissionGroup | undefined, token: object | undefined): boolean {
+  return !!active && active.pending > 0 && active.token === token && admissionScope.getStore()?.group === active;
+}
+function admissionGroup(
+  active: AdmissionGroup | undefined,
+  tail: AdmissionGroup | undefined,
+  token: object | undefined,
+  context: SessionContext | undefined,
+): AdmissionGroup {
+  const reentrant = isReentrantAdmission(active, token);
+  return active && (reentrant || (token && active.token === token))
+    ? active
+    : token && tail?.token === token
+      ? tail
+      : {
+          token,
+          context,
+          pending: 0,
+          waiting: [],
+          tracker: {},
+          trackers: new Map(),
+          ambiguous: false,
+          unresumed: new Set(),
+        };
+}
+function selectAdmission(
+  info: DatabaseInfo,
+  context: SessionContext | undefined,
+): {
+  scope: AdmissionGate;
+  active: AdmissionGroup | undefined;
+  tail: AdmissionGroup | undefined;
+  group: AdmissionGroup;
+} {
+  const token = context ?? prismaScope.getStore();
+  let gate = queues.get(info.id);
+  if (!gate) {
+    gate = { waiting: [] };
+    queues.set(info.id, gate);
+  }
+  const scope = gate;
+  const active = scope.active;
+  const tail = scope.waiting.at(-1);
+  const group = admissionGroup(active, tail, token, context);
+  return { scope, active, tail, group };
+}
+type AdmissionWait = { cancelled: boolean; timer?: ReturnType<typeof setTimeout>; watch?: ReturnType<typeof setTimeout>; lease?: AdmissionLease };
+function startAdmissionLease(
+  group: AdmissionGroup,
+  wait: AdmissionWait,
+  onAbandon: (() => void) | undefined,
+  resolve: () => void,
+): void {
+  if (wait.cancelled) return;
+  if (group.pending > 0) {
+    group.ambiguous = true;
+    for (const tracker of group.trackers.keys()) ambiguousTrackers.add(tracker);
+  }
+  group.pending++;
+  wait.lease = { at: Date.now(), dropped: false, onAbandon };
+  group.unresumed.add(wait.lease);
+  resolve();
+}
+function armAdmissionWait(
+  info: DatabaseInfo,
+  selection: ReturnType<typeof selectAdmission>,
+  wait: AdmissionWait,
+  start: () => void,
+  reject: (reason: Error) => void,
+): void {
+  const { scope, group } = selection;
+  const check = () => {
+    if (wait.lease || wait.cancelled) return;
+    dropUnresumedAdmissions(scope, info.id, Date.now());
+    if (!wait.lease) wait.watch = setTimeout(check, ADMISSION_WATCH_MS);
+  };
+  wait.watch = setTimeout(check, ADMISSION_WATCH_MS);
+  if (!group.pending)
+    wait.timer = setTimeout(() => {
+      wait.cancelled = true;
+      const index = group.waiting.indexOf(start);
+      if (index >= 0) group.waiting.splice(index, 1);
+      if (!group.pending && !group.waiting.length) {
+        const position = scope.waiting.indexOf(group);
+        if (position >= 0) scope.waiting.splice(position, 1);
+      }
+      reject(new Error('D1 Prisma admission timed out'));
+    }, 30_000);
+}
+function queueAdmission(
+  info: DatabaseInfo,
+  selection: ReturnType<typeof selectAdmission>,
+  onAbandon: (() => void) | undefined,
+  wait: AdmissionWait,
+): Promise<void> {
+  const { scope, active, tail, group } = selection;
+  return new Promise<void>((resolve, reject) => {
+    const start = () => startAdmissionLease(group, wait, onAbandon, resolve);
+    if (group === active) start();
+    else {
+      group.waiting.push(start);
+      if (group !== tail) {
+        if (!active) startAdmissionGroup(scope, info.id, group);
+        else scope.waiting.push(group);
+      }
+    }
+    if (wait.lease) return;
+    armAdmissionWait(info, selection, wait, start, reject);
+  });
+}
 
-export async function runD1SessionOperation<T>(database: object, operation: () => Promise<T>, onAbandon?: () => void): Promise<T> {
+function acceptAdmissionLease(group: AdmissionGroup, wait: AdmissionWait): void {
+  const admittedLease = wait.lease;
+  if (!admittedLease || admittedLease.dropped) throw new Error('D1 Prisma admission abandoned');
+  group.unresumed.delete(admittedLease);
+}
+export async function runD1SessionOperation<T>(
+  database: object,
+  operation: () => Promise<T>,
+  onAbandon?: () => void,
+): Promise<T> {
   const info = infos.get(database);
   const current = storage.getStore();
   const context = current && !current.closed ? current : undefined;
   if (!info) return operation();
-  const token = context ?? prismaScope.getStore();
-  let gate = queues.get(info.id);
-  if (!gate) { gate = { waiting:[] }; queues.set(info.id, gate); }
-  const scope = gate;
-  const active = scope.active;
-  const tail = scope.waiting.at(-1);
-  const reentrant = active && active.pending > 0 && active.token === token && admissionScope.getStore()?.group === active;
-  const group: AdmissionGroup = active && (reentrant || (token && active.token === token)) ? active : token && tail?.token === token ? tail : { token, context, pending:0, waiting:[], tracker:{}, trackers:new Map(), ambiguous:false, unresumed:new Set() };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let watch: ReturnType<typeof setTimeout> | undefined;
-  let lease: AdmissionLease | undefined;
+  const selection = selectAdmission(info, context);
+  const { scope, group } = selection;
+  const wait: AdmissionWait = { cancelled: false };
   try {
-    await new Promise<void>((resolve, reject) => {
-      let cancelled = false;
-      const start = () => {
-        if (cancelled) return;
-        if (group.pending > 0) {
-          group.ambiguous = true;
-          for (const tracker of group.trackers.keys()) ambiguousTrackers.add(tracker);
-        }
-        group.pending++;
-        lease = { at:Date.now(), dropped:false, onAbandon };
-        group.unresumed.add(lease);
-        resolve();
-      };
-      if (group === active) start();
-      else {
-        group.waiting.push(start);
-        if (group !== tail) {
-          if (!active) startAdmissionGroup(scope, info.id, group);
-          else scope.waiting.push(group);
-        }
-      }
-      if (lease) return;
-      const check = () => {
-        if (lease || cancelled) return;
-        dropUnresumedAdmissions(scope, info.id, Date.now());
-        if (!lease) watch = setTimeout(check, ADMISSION_WATCH_MS);
-      };
-      watch = setTimeout(check, ADMISSION_WATCH_MS);
-      if (!group.pending) timer = setTimeout(() => {
-        cancelled = true;
-        const index = group.waiting.indexOf(start);
-        if (index >= 0) group.waiting.splice(index, 1);
-        if (!group.pending && !group.waiting.length) {
-          const position = scope.waiting.indexOf(group);
-          if (position >= 0) scope.waiting.splice(position, 1);
-        }
-        reject(new Error('D1 Prisma admission timed out'));
-      }, 30_000);
-    });
+    await queueAdmission(info, selection, onAbandon, wait);
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    if (watch !== undefined) clearTimeout(watch);
+    if (wait.timer !== undefined) clearTimeout(wait.timer);
+    if (wait.watch !== undefined) clearTimeout(wait.watch);
   }
-  const admittedLease = lease;
-  if (!admittedLease || admittedLease.dropped) throw new Error('D1 Prisma admission abandoned');
-  group.unresumed.delete(admittedLease);
+  acceptAdmissionLease(group, wait);
   const tracker = tracking.getStore();
   const primary = primarySource.getStore();
   if (primary && !group.primary) group.primary = primary;
   addTracker(group, tracker);
-  try { return await admissionScope.run({ group, tracker }, operation); }
-  finally {
+  try {
+    return await admissionScope.run({ group, tracker }, operation);
+  } finally {
     removeTracker(group, tracker);
     releaseAdmission(scope, info.id, group);
   }
@@ -219,13 +291,18 @@ function contextFor(): SessionContext | undefined {
   return context && !context.closed ? context : undefined;
 }
 
+function sessionConstraint(info: DatabaseInfo, context: SessionContext, write: boolean, reanchor: boolean): string {
+  return info.primaryOnly || reanchor || write || info.primary || context.primary || context.primaryIds.has(info.id)
+    ? 'first-primary'
+    : (context.input[info.id] ?? 'first-unconstrained');
+}
 function sessionFor(info: DatabaseInfo, context: SessionContext, write: boolean): D1DatabaseSession {
   let session = info.primaryOnly ? undefined : context.sessions.get(info.id);
   const primary = primarySource.getStore();
   const reanchor = !!primary && !primary.has(info.id);
   if (reanchor) { primary.add(info.id); session = undefined; }
   if (!session) {
-    session = info.db.withSession(info.primaryOnly || reanchor || write || info.primary || context.primary || context.primaryIds.has(info.id) ? 'first-primary' : context.input[info.id] ?? 'first-unconstrained');
+    session = info.db.withSession(sessionConstraint(info, context, write, reanchor));
     context.sessions.set(info.id, session);
   }
   return session;
@@ -270,7 +347,7 @@ export function d1SessionBookmarkFloor(): D1Bookmarks | undefined {
   const context = storage.getStore();
   return context && !context.closed ? { ...context.input } : undefined;
 }
-export function d1SessionBookmarks(): D1Bookmarks | undefined {
+function d1SessionBookmarks(): D1Bookmarks | undefined {
   const context = storage.getStore();
   return context && !context.closed ? { ...context.bookmarks } : undefined;
 }
@@ -287,6 +364,18 @@ export function responseD1SessionBookmarks(headers: Headers, source?: D1Bookmark
   if (upstream && !mergeD1Bookmarks(result, Object.fromEntries(Object.entries(upstream).filter(([id]) => context.allowedIds.has(id))))) throw new RangeError('D1 bookmark capacity exceeded');
   if (source && !mergeD1Bookmarks(result, source)) throw new RangeError('D1 bookmark capacity exceeded');
   return result;
+}
+export function trackedD1Response(tracked: { value: Response; bookmarks?: D1Bookmarks }): Response {
+  let response = tracked.value;
+  const bookmarks = responseD1SessionBookmarks(response.headers, tracked.bookmarks);
+  if (bookmarks) {
+    const headers = new Headers(response.headers);
+    const encoded = serializeD1Bookmarks(bookmarks);
+    if (encoded) headers.set(D1_BOOKMARK_HEADER, encoded);
+    varyD1Bookmarks(headers);
+    response = new Response(response.body, { status:response.status, statusText:response.statusText, headers });
+  }
+  return response;
 }
 export function d1SessionResponseBookmarks(): D1Bookmarks | undefined {
   const context = storage.getStore();
@@ -374,14 +463,21 @@ export function unwrapD1SessionCacheValue(value: unknown, databaseIds: readonly 
   return { value: Reflect.get(value, 'value'), bookmarks };
 }
 
+function readSessionCachedValue(
+  value: unknown,
+  info: DatabaseInfo | undefined,
+): ReturnType<typeof unwrapD1SessionCacheValue> {
+  if (d1SessionBookmarkFloor() && !info) return null;
+  const cached = unwrapD1SessionCacheValue(value, info ? [info.id] : []);
+  if (d1SessionBookmarkFloor() && info && !cached?.bookmarks?.[info.id]) return null;
+  return cached;
+}
 export function d1SessionCacheHooks(database: object): CacheSessionHooks {
   return {
     key: () => d1SessionBookmarkFloor() ? 'd1-session-v1' : null,
     read(value) {
       const info = infos.get(database);
-      if (d1SessionBookmarkFloor() && !info) return null;
-      const cached = unwrapD1SessionCacheValue(value, info ? [info.id] : []);
-      if (d1SessionBookmarkFloor() && info && !cached?.bookmarks?.[info.id]) return null;
+      const cached = readSessionCachedValue(value, info);
       if (cached?.bookmarks) advanceD1SessionBookmarks(cached.bookmarks);
       return cached;
     },
@@ -402,6 +498,24 @@ export function d1SessionCacheHooks(database: object): CacheSessionHooks {
   };
 }
 
+function canForcePrimary(info: DatabaseInfo, context: SessionContext): boolean {
+  return (
+    !context.sessions.has(info.id) ||
+    context.primary ||
+    info.primary ||
+    info.primaryOnly ||
+    context.primaryIds.has(info.id)
+  );
+}
+function assertSessionConstraint(info: DatabaseInfo, context: SessionContext, constraint: string | undefined): void {
+  if (constraint && constraint !== 'first-unconstrained' && constraint !== context.input[info.id]) {
+    if (constraint === 'first-primary' && canForcePrimary(info, context)) {
+      context.primaryIds.add(info.id);
+      return;
+    }
+    throw new Error('Explicit D1 session constraint conflicts with request session');
+  }
+}
 function facade(info: DatabaseInfo): D1Database {
   type Statement = { sql: string; values: unknown[] };
   const statements = new WeakMap<D1PreparedStatement, Statement>();
@@ -475,10 +589,7 @@ function facade(info: DatabaseInfo): D1Database {
         if (info.primaryOnly) throw new Error('Primary-only D1 sessions require an active scope');
         return info.db.withSession(constraint);
       }
-      if (constraint && constraint !== 'first-unconstrained' && constraint !== context.input[info.id]) {
-        if (constraint === 'first-primary' && (!context.sessions.has(info.id) || context.primary || info.primary || info.primaryOnly || context.primaryIds.has(info.id))) { context.primaryIds.add(info.id); return { prepare, batch, getBookmark: () => context.sessions.get(info.id)?.getBookmark() ?? null }; }
-        throw new Error('Explicit D1 session constraint conflicts with request session');
-      }
+      assertSessionConstraint(info, context, constraint);
       return { prepare, batch, getBookmark: () => context.sessions.get(info.id)?.getBookmark() ?? null };
     },
   };
@@ -486,49 +597,141 @@ function facade(info: DatabaseInfo): D1Database {
   sessionFacades.set(database, { info, alias:false });
   return database;
 }
-
-export function sessionD1Env<Env extends object>(env: Env, options: D1ReadSessionOptions): Env {
-    const raw: unknown = Reflect.get(env, options.databaseIdsEnv);
-    if (raw === undefined) return env;
-    let parsed: unknown;
-    try { parsed = typeof raw === 'string' ? JSON.parse(raw) : null; } catch { parsed = null; }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`Invalid ${options.databaseIdsEnv}`);
-    const ids = Object.fromEntries(Object.entries(parsed).map(([name, id]) => {
-      if (!isD1BindingName(name, { ...options, envPrefix:'', coordinatorNamePrefix:'', coordinatorClass:'', readModels:[], unfencedWriteTables:[] }) || typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) throw new Error('Invalid D1 database identity');
+function parseD1Identities(raw: unknown, options: D1ReadSessionOptions): Record<string, string> {
+  let parsed: unknown;
+  try {
+    parsed = typeof raw === 'string' ? JSON.parse(raw) : null;
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+    throw new Error(`Invalid ${options.databaseIdsEnv}`);
+  const ids = Object.fromEntries(
+    Object.entries(parsed).map(([name, id]) => {
+      if (
+        !isD1BindingName(name, {
+          ...options,
+          envPrefix: '',
+          coordinatorNamePrefix: '',
+          coordinatorClass: '',
+          readModels: [],
+          unfencedWriteTables: [],
+        }) ||
+        typeof id !== 'string' ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+      )
+        throw new Error('Invalid D1 database identity');
       return [name, id.toLowerCase()];
-    }));
-    const primaryIds = new Set((options.primaryBindings ?? []).map((name) => ids[name]).filter((id): id is string => typeof id === 'string'));
-    const primaryOnlyIds = new Set((options.primaryOnlyBindings ?? []).map((name) => {
+    }),
+  );
+  return ids;
+}
+function primaryOnlyIdentities(env: object, options: D1ReadSessionOptions, ids: Record<string, string>): Set<string> {
+  const primaryOnlyIds = new Set(
+    (options.primaryOnlyBindings ?? []).map((name) => {
       const db: unknown = Reflect.get(env, name);
       const id = ids[name];
-      if (!Object.prototype.propertyIsEnumerable.call(env, name) || !id ||
-          !db || typeof db !== 'object' || typeof Reflect.get(db, 'withSession') !== 'function') {
+      if (
+        !Object.prototype.propertyIsEnumerable.call(env, name) ||
+        !id ||
+        !db ||
+        typeof db !== 'object' ||
+        typeof Reflect.get(db, 'withSession') !== 'function'
+      ) {
         throw new Error(`Missing primary-only D1 identity or binding: ${name}`);
       }
       return id;
-    }));
-    const scoped = { ...env };
-    for (const name of options.bindingNames) if (!Reflect.has(env, name)) throw new Error(`Missing D1 binding: ${name}`);
-    for (const [name, db] of Object.entries(env)) {
-      if (options.bindingPrefixes.some((prefix) => name.startsWith(prefix)) && !isD1BindingName(name, { ...options, envPrefix:'', coordinatorNamePrefix:'', coordinatorClass:'', readModels:[], unfencedWriteTables:[] })) throw new Error(`Invalid D1 binding: ${name}`);
-      if (!isD1BindingName(name, { ...options, envPrefix:'', coordinatorNamePrefix:'', coordinatorClass:'', readModels:[], unfencedWriteTables:[] })) continue;
-      const id: string | undefined = ids[name];
-      if (!id || !db || typeof db !== 'object' || typeof Reflect.get(db, 'withSession') !== 'function') throw new Error(`Missing D1 identity or binding: ${name}`);
-      const primary = primaryIds.has(id);
-      const primaryOnly = primaryOnlyIds.has(id);
-      const existing = sessionFacades.get(db);
-      if (existing && existing.info.id !== id) throw new Error(`Conflicting D1 identity: ${name}`);
-      if (existing && existing.info.primary === primary && existing.info.primaryOnly === primaryOnly) { Reflect.set(scoped, name, db); continue; }
-      if (existing?.alias) throw new Error(`Conflicting D1 session policy: ${name}`);
-      const source = existing?.info.db ?? db;
-      let variants = facades.get(source);
-      if (!variants) { variants = new Map(); facades.set(source, variants); }
-      const key = `${id}:${primary}:${primaryOnly}`;
-      let wrapped = variants.get(key);
-      if (!wrapped) { wrapped = facade({ id, db: source as D1Database, primary, primaryOnly }); variants.set(key, wrapped); }
-      Reflect.set(scoped, name, wrapped);
-    }
-    return scoped;
+    }),
+  );
+  return primaryOnlyIds;
+}
+function facadeVariant(source: object, id: string, primary: boolean, primaryOnly: boolean): D1Database {
+  let variants = facades.get(source);
+  if (!variants) {
+    variants = new Map();
+    facades.set(source, variants);
+  }
+  const key = `${id}:${primary}:${primaryOnly}`;
+  let wrapped = variants.get(key);
+  if (!wrapped) {
+    wrapped = facade({ id, db: source as D1Database, primary, primaryOnly });
+    variants.set(key, wrapped);
+  }
+  return wrapped;
+}
+function resolveD1Facade(name: string, db: object, id: string, primary: boolean, primaryOnly: boolean): object {
+  const existing = sessionFacades.get(db);
+  if (existing && existing.info.id !== id) throw new Error(`Conflicting D1 identity: ${name}`);
+  if (existing && existing.info.primary === primary && existing.info.primaryOnly === primaryOnly) return db;
+  if (existing?.alias) throw new Error(`Conflicting D1 session policy: ${name}`);
+  const source = existing?.info.db ?? db;
+  return facadeVariant(source, id, primary, primaryOnly);
+}
+function installD1Binding(
+  scoped: object,
+  name: string,
+  db: unknown,
+  ids: Record<string, string>,
+  primaryIds: Set<string>,
+  primaryOnlyIds: Set<string>,
+): void {
+  const id: string | undefined = ids[name];
+  if (!id || !db || typeof db !== 'object' || typeof Reflect.get(db, 'withSession') !== 'function')
+    throw new Error(`Missing D1 identity or binding: ${name}`);
+  const primary = primaryIds.has(id);
+  const primaryOnly = primaryOnlyIds.has(id);
+  const wrapped = resolveD1Facade(name, db, id, primary, primaryOnly);
+  Reflect.set(scoped, name, wrapped);
+}
+function installD1Facades<Env extends object>(
+  env: Env,
+  scoped: Env,
+  options: D1ReadSessionOptions,
+  ids: Record<string, string>,
+  primaryIds: Set<string>,
+  primaryOnlyIds: Set<string>,
+): void {
+  for (const [name, db] of Object.entries(env)) {
+    if (
+      options.bindingPrefixes.some((prefix) => name.startsWith(prefix)) &&
+      !isD1BindingName(name, {
+        ...options,
+        envPrefix: '',
+        coordinatorNamePrefix: '',
+        coordinatorClass: '',
+        readModels: [],
+        unfencedWriteTables: [],
+      })
+    )
+      throw new Error(`Invalid D1 binding: ${name}`);
+    if (
+      !isD1BindingName(name, {
+        ...options,
+        envPrefix: '',
+        coordinatorNamePrefix: '',
+        coordinatorClass: '',
+        readModels: [],
+        unfencedWriteTables: [],
+      })
+    )
+      continue;
+    installD1Binding(scoped, name, db, ids, primaryIds, primaryOnlyIds);
+  }
+}
+
+
+export function sessionD1Env<Env extends object>(env: Env, options: D1ReadSessionOptions): Env {
+  const raw: unknown = Reflect.get(env, options.databaseIdsEnv);
+  if (raw === undefined) return env;
+  const ids = parseD1Identities(raw, options);
+  const primaryIds = new Set(
+    (options.primaryBindings ?? []).map((name) => ids[name]).filter((id): id is string => typeof id === 'string'),
+  );
+  const primaryOnlyIds = primaryOnlyIdentities(env, options, ids);
+  const scoped = { ...env };
+  for (const name of options.bindingNames) if (!Reflect.has(env, name)) throw new Error(`Missing D1 binding: ${name}`);
+  installD1Facades(env, scoped, options, ids, primaryIds, primaryOnlyIds);
+  return scoped;
 }
 
 export function wrapD1ReadSessionHandler<Env extends object, Context>(handler: (request: Request, env: Env, context: Context) => Promise<Response>, options: D1ReadSessionOptions): (request: Request, env: Env, context: Context) => Promise<Response> {

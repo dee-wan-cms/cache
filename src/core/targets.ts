@@ -2,7 +2,7 @@ import type { RelationInfo } from "./types";
 
 import { isPlainRecord } from "./pk";
 
-export const MAX_RELATION_DEPTH = 10;
+const MAX_RELATION_DEPTH = 10;
 
 const RELATION_FILTER_KEYS = ["some", "every", "none", "is", "isNot"];
 const LOGICAL_KEYS = new Set(["AND", "OR", "NOT"]);
@@ -28,6 +28,14 @@ function reach(walk: Walk, relation: RelationInfo): void {
   walk.out.relational = true;
 }
 
+function walkRelationFilter(walk: Walk, relation: RelationInfo, nested: unknown, depth: number): boolean {
+  reach(walk, relation);
+  if (!isPlainRecord(nested)) return true;
+  const wrapped = RELATION_FILTER_KEYS.filter((wrapper) => wrapper in nested);
+  const inner = wrapped.length > 0 ? wrapped.map((wrapper) => nested[wrapper]) : [nested];
+  return inner.every((item) => walkFilter(walk, relation.targetModel, item, depth + 1));
+}
+
 function walkFilter(walk: Walk, model: string, value: unknown, depth: number): boolean {
   if (depth > MAX_RELATION_DEPTH) return false;
   if (Array.isArray(value)) return value.every((item) => walkFilter(walk, model, item, depth + 1));
@@ -40,11 +48,7 @@ function walkFilter(walk: Walk, model: string, value: unknown, depth: number): b
     }
     const relation = relations.get(key);
     if (!relation) continue;
-    reach(walk, relation);
-    if (!isPlainRecord(nested)) continue;
-    const wrapped = RELATION_FILTER_KEYS.filter((wrapper) => wrapper in nested);
-    const inner = wrapped.length > 0 ? wrapped.map((wrapper) => nested[wrapper]) : [nested];
-    if (!inner.every((item) => walkFilter(walk, relation.targetModel, item, depth + 1))) return false;
+    if (!walkRelationFilter(walk, relation, nested, depth)) return false;
   }
   return true;
 }
@@ -61,6 +65,18 @@ function walkCount(walk: Walk, model: string, count: unknown, depth: number): bo
   return true;
 }
 
+function walkProjection(walk: Walk, model: string, projection: unknown, depth: number): boolean {
+  if (!isPlainRecord(projection)) return true;
+  if (!walkCount(walk, model, projection._count, depth)) return false;
+  for (const relation of walk.graph[model] ?? []) {
+    const nested = projection[relation.fieldName];
+    if (!nested) continue;
+    reach(walk, relation);
+    if (!walkArgs(walk, relation.targetModel, nested, depth + 1)) return false;
+  }
+  return true;
+}
+
 function walkArgs(walk: Walk, model: string, args: unknown, depth: number): boolean {
   walk.out.models.add(model);
   if (!isPlainRecord(args)) return true;
@@ -68,14 +84,7 @@ function walkArgs(walk: Walk, model: string, args: unknown, depth: number): bool
     if (!walkFilter(walk, model, filter, depth)) return false;
   }
   for (const projection of [args.include, args.select]) {
-    if (!isPlainRecord(projection)) continue;
-    if (!walkCount(walk, model, projection._count, depth)) return false;
-    for (const relation of walk.graph[model] ?? []) {
-      const nested = projection[relation.fieldName];
-      if (!nested) continue;
-      reach(walk, relation);
-      if (!walkArgs(walk, relation.targetModel, nested, depth + 1)) return false;
-    }
+    if (!walkProjection(walk, model, projection, depth)) return false;
   }
   return true;
 }

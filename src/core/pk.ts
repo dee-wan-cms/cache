@@ -1,10 +1,10 @@
-export type PkValue = number | string;
+type PkValue = number | string;
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-export function encodePk(parts: ReadonlyArray<PkValue>): string {
+function encodePk(parts: ReadonlyArray<PkValue>): string {
   return parts.map((part) => encodeURIComponent(String(part))).join(":");
 }
 

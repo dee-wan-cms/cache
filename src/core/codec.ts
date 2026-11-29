@@ -67,11 +67,13 @@ export function decode(value: unknown, decimal?: DecimalConstructor): unknown {
   if ((tag === "o" || tag === "c") && isRecord(record.v)) return decodeRecord(record.v, decimal);
   if (tag === "u") return undefined;
   if (typeof tag === "string" && typeof record.v === "string") {
-    if (tag === "n") return BigInt(record.v);
-    if (tag === "f") return Number(record.v);
-    if (tag === "d") return new Date(record.v);
-    if (tag === "b") return base64ToBytes(record.v);
-    if (tag === "m") return decimal ? new decimal(record.v) : record.v;
+    switch (tag) {
+      case "n": return BigInt(record.v);
+      case "f": return Number(record.v);
+      case "d": return new Date(record.v);
+      case "b": return base64ToBytes(record.v);
+      case "m": return decimal ? new decimal(record.v) : record.v;
+    }
   }
   return decodeRecord(record, decimal);
 }

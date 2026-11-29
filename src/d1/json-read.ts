@@ -1,3 +1,4 @@
+import { bufferResponseBody } from '../core/read-body';
 import type { D1Database } from '@cloudflare/workers-types';
 import { cacheD1Read, type D1ReadOptions } from './read';
 
@@ -37,26 +38,8 @@ export async function responseEntry(response: Response): Promise<JsonResponseEnt
   if (length !== null && (!/^(?:0|[1-9]\d*)$/.test(length) || !Number.isSafeInteger(Number(length)) || Number(length) > MAX_BODY_BYTES)) return null;
   const reader = response.clone().body?.getReader();
   if (!reader) return null;
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('buffered body timeout')), 1000); });
-    for (;;) {
-      const next = await Promise.race([reader.read(), timeout]);
-      if (next.done) break;
-      size += next.value.byteLength;
-      if (size > MAX_BODY_BYTES) return null;
-      chunks.push(next.value);
-    }
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    void reader.cancel().catch(() => undefined);
-  }
-  if (length !== null && size !== Number(length)) return null;
-  const joined = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.byteLength; }
+  const joined = await bufferResponseBody(reader, MAX_BODY_BYTES, 1000, 'buffered body timeout', length);
+  if (!joined) return null;
   const body = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(joined);
   try { JSON.parse(body); } catch { return null; }
   const headers: [string, string][] = [...response.headers.entries()].filter(([name]) => !hopHeaders.has(name.toLowerCase()));

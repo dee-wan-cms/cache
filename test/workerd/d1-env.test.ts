@@ -7,7 +7,7 @@ const source = `
 import { cacheD1Env } from './env';
 import { createDurableObjectStore } from '../cloudflare/store';
 const policy = { envPrefix:'CMS_CACHE', bindingNames:['DB'], bindingPrefixes:['SITE_DB_'], coordinatorNamePrefix:'cms:', coordinatorClass:'CacheCoordinator', readModels:['content_model','custom_field','component','language'], unfencedWriteTables:['editor_presence','working_draft','session','verification','instance_setting'] }; 
-export { CacheCoordinator } from '@dee-wan/cache/cloudflare';
+export { CacheCoordinator } from '../cloudflare/coordinator';
 export default {
   async fetch(request, env) {
     const id = '00000000-0000-0000-0000-000000000001';

@@ -212,6 +212,14 @@ export type D1BookmarkFetchOptions = { storage?: D1BookmarkStorage } & (
   | { advanceOn: 'mutations-and-fresh-reads'; freshnessHeader: string; excludedPaths?: readonly string[] }
 );
 
+function advancesD1Bookmarks(request: Request, response: Response, headers: Headers, options: D1BookmarkFetchOptions): boolean {
+  const method = request.method.toUpperCase();
+  return options.advanceOn !== 'mutations-and-fresh-reads' ||
+    (!matchesPath(new URL(request.url).pathname, options.excludedPaths ?? []) &&
+        ((method === 'GET' && response.ok && headers.has(options.freshnessHeader)) ||
+         (!['GET', 'HEAD', 'OPTIONS'].includes(method) && response.ok)));
+}
+
 export function createD1BookmarkFetch(fetcher: typeof fetch = fetch, options: D1BookmarkFetchOptions = {}): typeof fetch {
   const origins = new Map<string, Record<string, string>>();
   return async (input, init) => {
@@ -247,11 +255,7 @@ export function createD1BookmarkFetch(fetcher: typeof fetch = fetch, options: D1
     else headers.delete(D1_BOOKMARK_HEADER);
     const response = await fetcher(new Request(request, { headers }));
     mergeStored();
-    const method = request.method.toUpperCase();
-    const advance = options.advanceOn !== 'mutations-and-fresh-reads' ||
-      (!matchesPath(new URL(request.url).pathname, options.excludedPaths ?? []) &&
-        ((method === 'GET' && response.ok && headers.has(options.freshnessHeader)) ||
-         (!['GET', 'HEAD', 'OPTIONS'].includes(method) && response.ok)));
+    const advance = advancesD1Bookmarks(request, response, headers, options);
     if (advance && !mergeD1Bookmarks(bookmarks, parseD1Bookmarks(response.headers.get(D1_BOOKMARK_HEADER)))) throw new RangeError('D1 bookmark capacity exceeded');
     persist();
     return response;

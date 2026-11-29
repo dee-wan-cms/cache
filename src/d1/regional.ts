@@ -1,10 +1,11 @@
+import { bufferResponseBody } from '../core/read-body';
 import { decode, encode, sha256Hex, stableStringify } from '../core/codec';
 import { cacheMatch } from '../cache-match';
 import { boundedValue } from '../core/bounded-value';
 import type { DecimalConstructor } from '../core/types';
 
 const MAX_IDENTITY_BYTES = 32_768;
-export const MAX_VALUE_BYTES = 1_500_000;
+export const MAX_REGIONAL_VALUE_BYTES = 1_500_000;
 export const MAX_RESPONSE_LEASE_BYTES = 8_000_000;
 
 function sameEncodedValue(left: unknown, right: unknown): boolean {
@@ -20,7 +21,16 @@ function sameEncodedValue(left: unknown, right: unknown): boolean {
   return same(left, right, 0);
 }
 
-export function createRegionalCache(maxMs: number, maxValueBytes = MAX_VALUE_BYTES, options: { cache?: () => Pick<Cache, 'match' | 'put'>; now?: () => number } = {}) {
+function validRegionalStart(envelope: unknown, ttl: number, maxMs: number, currentTime: number): envelope is object & { started:number } {
+  if (!Number.isFinite(ttl) || ttl <= 0 || ttl > maxMs || !envelope || typeof envelope !== 'object' || !('started' in envelope) || typeof envelope.started !== 'number' || !Number.isSafeInteger(envelope.started) || envelope.started > currentTime) return false;
+  return true;
+}
+function validRegionalExpiry(envelope: object & { started:number }, ttl: number, currentTime: number): envelope is object & { started:number; expires:number; value:unknown } {
+  if (!('expires' in envelope) || typeof envelope.expires !== 'number' || !Number.isSafeInteger(envelope.expires) || envelope.expires <= currentTime || envelope.expires > envelope.started + ttl || envelope.expires > currentTime + ttl || !('value' in envelope)) return false;
+  return true;
+}
+
+export function createRegionalCache(maxMs: number, maxValueBytes = MAX_REGIONAL_VALUE_BYTES, options: { cache?: () => Pick<Cache, 'match' | 'put'>; now?: () => number } = {}) {
   const cache = options.cache ?? (() => caches.default);
   const now = options.now ?? (() => Date.now());
   async function regionalKey(ttl: number | undefined, identity: unknown): Promise<string | null> {
@@ -32,36 +42,26 @@ export function createRegionalCache(maxMs: number, maxValueBytes = MAX_VALUE_BYT
     } catch { return null; }
   }
 
+  const readEnvelope = async (response: Response): Promise<{ envelope:unknown } | null> => {
+    const reader = response.body?.getReader();
+    if (!reader) return null;
+    const bytes = await bufferResponseBody(reader, maxValueBytes, 1000, 'cache body timeout', null);
+    if (!bytes) return null;
+    const text = new TextDecoder('utf-8', { fatal:true, ignoreBOM:false }).decode(bytes);
+    const envelope: unknown = JSON.parse(text);
+    return { envelope };
+  };
+
   async function regionalRead(key: string | null, ttl = maxMs, decimal?: DecimalConstructor): Promise<{ value: unknown; expires: number } | null> {
     if (!key) return null;
     try {
       const response = await cacheMatch(() => cache().match(key));
       if (!response || response.status !== 200 || response.headers.has('set-cookie')) return null;
-      const reader = response.body?.getReader();
-      if (!reader) return null;
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('cache body timeout')), 1000); });
-        for (;;) {
-          const part = await Promise.race([reader.read(), timeout]);
-          if (part.done) break;
-          size += part.value.byteLength;
-          if (size > maxValueBytes) return null;
-          chunks.push(part.value);
-        }
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-        void reader.cancel().catch(() => undefined);
-      }
-      const bytes = new Uint8Array(size);
-      let offset = 0;
-      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-      const text = new TextDecoder('utf-8', { fatal:true, ignoreBOM:false }).decode(bytes);
-      const envelope: unknown = JSON.parse(text);
+      const parsed = await readEnvelope(response);
+      if (!parsed) return null;
+      const { envelope } = parsed;
       const currentTime = now();
-      if (!Number.isFinite(ttl) || ttl <= 0 || ttl > maxMs || !envelope || typeof envelope !== 'object' || !('started' in envelope) || typeof envelope.started !== 'number' || !Number.isSafeInteger(envelope.started) || envelope.started > currentTime || !('expires' in envelope) || typeof envelope.expires !== 'number' || !Number.isSafeInteger(envelope.expires) || envelope.expires <= currentTime || envelope.expires > envelope.started + ttl || envelope.expires > currentTime + ttl || !('value' in envelope)) return null;
+      if (!validRegionalStart(envelope, ttl, maxMs, currentTime) || !validRegionalExpiry(envelope, ttl, currentTime)) return null;
       const value = decode(envelope.value, decimal);
       return value !== null && value !== undefined && boundedValue(value, maxValueBytes, false) && sameEncodedValue(encode(value), envelope.value) ? { value, expires: envelope.expires } : null;
     } catch { return null; }

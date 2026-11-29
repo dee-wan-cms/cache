@@ -1,7 +1,7 @@
-export const WRITE_PATH_ATTEMPTS = 3;
-export const MAX_COORDINATOR_NAME_LENGTH = 256;
+const WRITE_PATH_ATTEMPTS = 3;
+const MAX_COORDINATOR_NAME_LENGTH = 256;
 
-export const LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"] as const;
+const LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"] as const;
 
 export type CoordinatorLocationHint = (typeof LOCATION_HINTS)[number];
 
