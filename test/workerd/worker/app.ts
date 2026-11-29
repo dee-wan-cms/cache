@@ -97,70 +97,98 @@ function countingDb(db: D1Database, counter: { statements: number }): D1Database
   });
 }
 
-async function runStep(client: object, base: PrismaClient, env: Env, step: Step): Promise<unknown> {
-  if ("invalidate" in step) {
-    const invalidate: unknown = Reflect.get(client, "$cacheInvalidate");
-    if (typeof invalidate !== "function") throw new Error("missing $cacheInvalidate");
-    return Reflect.apply(invalidate, client, [step.invalidate]);
-  }
-  if ("seedMeasure" in step) {
-    return base.measure.create({
-      data: {
-        amount: new Prisma.Decimal("10.25"),
-        at: new Date("2026-09-17T01:02:03.004Z"),
-        big: 1234567890123n,
-        blob: new Uint8Array([0, 255, 7]),
-        id: step.seedMeasure,
-        meta: step.meta ? Prisma[step.meta] : { $t: "d", nested: [{ $t: "o", v: 1 }], v: "not a date" },
-      },
-    });
-  }
+type OperationStep = { args?: unknown; model: string; op: string };
+type SeedStep = Extract<Step, { seedMeasure: number }>;
+type MetaStep = Extract<Step, { metaIs: "DbNull" | "JsonNull" }>;
+type TransactionStep = Extract<Step, { transaction: "batch" | "interactive" }>;
+type RawStep = Extract<Step, { raw: string }>;
+type ClientStep = Exclude<Step, SeedStep | MetaStep | TransactionStep>;
+type RawOrOperationStep = Exclude<ClientStep, Extract<Step, { invalidate: InvalidationTarget }> | Extract<Step, { fluentPosts: number }>>;
+
+function getMember(target: unknown, name: string): unknown {
+  return target && typeof target === "object" ? Reflect.get(target, name) : undefined;
+}
+
+function callClientMethod(client: object, name: string, args: unknown[]): unknown {
+  const method: unknown = Reflect.get(client, name);
+  if (typeof method !== "function") throw new Error(`missing ${name}`);
+  return Reflect.apply(method, client, args);
+}
+
+function seedMeasure(base: PrismaClient, step: SeedStep) {
+  return base.measure.create({
+    data: {
+      amount: new Prisma.Decimal("10.25"),
+      at: new Date("2026-09-17T01:02:03.004Z"),
+      big: 1234567890123n,
+      blob: new Uint8Array([0, 255, 7]),
+      id: step.seedMeasure,
+      meta: step.meta ? Prisma[step.meta] : { $t: "d", nested: [{ $t: "o", v: 1 }], v: "not a date" },
+    },
+  });
+}
+
+function runRaw(client: object, env: Env, step: RawStep): unknown {
+  const statement = () => env.DB.prepare(step.raw).bind(...(step.params ?? [])).run().then(() => null);
+  if (!step.rawTarget) return statement();
+  return callClientMethod(client, "$cacheRawWrite", [step.rawTarget, statement]);
+}
+
+function runFluentPosts(client: object, id: number): unknown {
+  const users: unknown = Reflect.get(client, "user");
+  const findUnique = getMember(users, "findUnique");
+  if (typeof findUnique !== "function") throw new Error("missing user.findUnique");
+  const pending: unknown = Reflect.apply(findUnique, users, [{ where: { id } }]);
+  const posts = getMember(pending, "posts");
+  if (typeof posts !== "function") throw new Error("missing fluent posts()");
+  return Reflect.apply(posts, pending, [{ orderBy: { id: "asc" } }]);
+}
+
+function runTransaction(client: object, step: TransactionStep): Promise<unknown> {
+  const transaction: unknown = Reflect.get(client, "$transaction");
+  if (typeof transaction !== "function") throw new Error("missing $transaction");
+  const pending: unknown =
+    step.transaction === "batch"
+      ? Reflect.apply(transaction, client, [step.steps.map((inner) => callOperation(client, inner))])
+      : Reflect.apply(transaction, client, [
+          async (tx: object) => {
+            const out: unknown[] = [];
+            for (const inner of step.steps) out.push(await callOperation(tx, inner));
+            return out;
+          },
+        ]);
+  return Promise.race([
+    pending,
+    sleep(8000).then(() => {
+      throw new Error("transaction did not settle within 8 s");
+    }),
+  ]);
+}
+
+function runRawOrOperationStep(client: object, env: Env, step: RawOrOperationStep): unknown {
   if ("rawDependency" in step) return env.OTHER.prepare(step.rawDependency).run();
-  if ("raw" in step) {
-    const statement = () => env.DB.prepare(step.raw).bind(...(step.params ?? [])).run().then(() => null);
-    if (!step.rawTarget) return statement();
-    const rawWrite: unknown = Reflect.get(client, "$cacheRawWrite");
-    if (typeof rawWrite !== "function") throw new Error("missing $cacheRawWrite");
-    return Reflect.apply(rawWrite, client, [step.rawTarget, statement]);
-  }
-  if ("fluentPosts" in step) {
-    const users: unknown = Reflect.get(client, "user");
-    const findUnique: unknown = users && typeof users === "object" ? Reflect.get(users, "findUnique") : undefined;
-    if (typeof findUnique !== "function") throw new Error("missing user.findUnique");
-    const pending: unknown = Reflect.apply(findUnique, users, [{ where: { id: step.fluentPosts } }]);
-    const posts: unknown = pending && typeof pending === "object" ? Reflect.get(pending, "posts") : undefined;
-    if (typeof posts !== "function") throw new Error("missing fluent posts()");
-    return Reflect.apply(posts, pending, [{ orderBy: { id: "asc" } }]);
-  }
-  if ("metaIs" in step) {
-    return callOperation(client, { args: { orderBy: { id: "asc" }, select: { id: true }, where: { meta: { equals: Prisma[step.metaIs] } } }, model: "measure", op: "findMany" });
-  }
-  if ("transaction" in step) {
-    const transaction: unknown = Reflect.get(client, "$transaction");
-    if (typeof transaction !== "function") throw new Error("missing $transaction");
-    const pending: unknown =
-      step.transaction === "batch"
-        ? Reflect.apply(transaction, client, [step.steps.map((inner) => callOperation(client, inner))])
-        : Reflect.apply(transaction, client, [
-            async (tx: object) => {
-              const out: unknown[] = [];
-              for (const inner of step.steps) out.push(await callOperation(tx, inner));
-              return out;
-            },
-          ]);
-    return Promise.race([
-      pending,
-      sleep(8000).then(() => {
-        throw new Error("transaction did not settle within 8 s");
-      }),
-    ]);
-  }
+  if ("raw" in step) return runRaw(client, env, step);
   return callOperation(client, step);
 }
 
-function callOperation(client: object, step: { args?: unknown; model: string; op: string }): unknown {
+function runClientStep(client: object, env: Env, step: ClientStep): unknown {
+  if ("invalidate" in step) return callClientMethod(client, "$cacheInvalidate", [step.invalidate]);
+  if ("fluentPosts" in step) return runFluentPosts(client, step.fluentPosts);
+  return runRawOrOperationStep(client, env, step);
+}
+
+async function runStep(client: object, base: PrismaClient, env: Env, step: Step): Promise<unknown> {
+  if ("seedMeasure" in step) return seedMeasure(base, step);
+  if ("transaction" in step) return runTransaction(client, step);
+  if ("metaIs" in step) {
+    return callOperation(client, { args: { orderBy: { id: "asc" }, select: { id: true }, where: { meta: { equals: Prisma[step.metaIs] } } }, model: "measure", op: "findMany" });
+  }
+  return runClientStep(client, env, step);
+}
+
+function callOperation(client: object, step: OperationStep): unknown {
   const delegate: unknown = Reflect.get(client, step.model);
-  const method: unknown = delegate && typeof delegate === "object" ? Reflect.get(delegate, step.op) : undefined;
+  const method = getMember(delegate, step.op);
   if (typeof method !== "function") throw new Error(`unknown operation ${step.model}.${step.op}`);
   return Reflect.apply(method, delegate, [step.args]);
 }
@@ -174,14 +202,29 @@ function hooksFor(request: RunRequest, db: D1Database): CacheTestHooks {
   };
 }
 
-function describe(value: unknown): unknown {
-  if (typeof value === "bigint") return `bigint:${value}`;
-  if (value instanceof Date) return `date:${value.toISOString()}`;
-  if (value instanceof Uint8Array) return `bytes:${Array.from(value).join(",")}`;
-  if (Prisma.Decimal.isDecimal(value)) return `decimal:${value.toFixed()}`;
+const describeBigint = (value: unknown) => (typeof value === "bigint" ? `bigint:${value}` : undefined);
+const describeDate = (value: unknown) => (value instanceof Date ? `date:${value.toISOString()}` : undefined);
+const describeBytes = (value: unknown) => (value instanceof Uint8Array ? `bytes:${Array.from(value).join(",")}` : undefined);
+const describeDecimal = (value: unknown) => (Prisma.Decimal.isDecimal(value) ? `decimal:${value.toFixed()}` : undefined);
+const scalarDescribers = [describeBigint, describeDate, describeBytes, describeDecimal];
+
+function describeScalar(value: unknown): string | undefined {
+  for (const describeOne of scalarDescribers) {
+    const described = describeOne(value);
+    if (described !== undefined) return described;
+  }
+  return undefined;
+}
+
+function describeContainer(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(describe);
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, describe(inner)]));
   return value;
+}
+
+function describe(value: unknown): unknown {
+  const scalar = describeScalar(value);
+  return scalar !== undefined ? scalar : describeContainer(value);
 }
 
 function innerProbe(counter: { inner: number }) {
@@ -236,67 +279,127 @@ function tenantFilter(name: string) {
   };
 }
 
-async function run(request: RunRequest, env: Env, ctx: ExecutionContext): Promise<Response> {
-  const counter = { inner: 0, statements: 0, cacheReads: 0, inspections: 0 };
-  const underlyingStore =
-    request.coordinator === "broken" ? brokenStore : createDurableObjectStore(env.COORDINATOR, {
-          name: request.coordinatorName ?? "test",
-          ...(request.locationHint ? { locationHint: request.locationHint } : {}),
-        });
-  const store: CacheStore = {
+type RunCounter = { inner: number; statements: number; cacheReads: number; inspections: number };
+
+const runProfile = () => ({ envPrefix:'TEST_CACHE', bindingNames:['DB'], bindingPrefixes:[], coordinatorNamePrefix:'test:', coordinatorClass:'CacheCoordinator', readModels:['User'], unfencedWriteTables:[] });
+
+function underlyingStoreFor(request: RunRequest, env: Env): CacheStore {
+  if (request.coordinator === "broken") return brokenStore;
+  return createDurableObjectStore(env.COORDINATOR, {
+    name: request.coordinatorName ?? "test",
+    ...(request.locationHint ? { locationHint: request.locationHint } : {}),
+  });
+}
+
+function runStoreFor(request: RunRequest, env: Env, counter: RunCounter): CacheStore {
+  const underlyingStore = underlyingStoreFor(request, env);
+  return {
     ...underlyingStore,
     coordinationIdentity: underlyingStore.coordinationIdentity ?? underlyingStore,
     read: async (input) => { counter.cacheReads++; const result = await underlyingStore.read(input); if (request.barrierOnHit && result.kind === 'hit') await waitAtBarrier(env.DB, request.barrierOnHit); return result; },
     inspectFences: async (input) => { counter.inspections++; if (!underlyingStore.inspectFences) throw new Error('inspection unavailable'); return underlyingStore.inspectFences(input); },
   };
-  const errors: string[] = [];
-  const profile = { envPrefix:'TEST_CACHE', bindingNames:['DB'], bindingPrefixes:[], coordinatorNamePrefix:'test:', coordinatorClass:'CacheCoordinator', readModels:['User'], unfencedWriteTables:[] };
-  const counted = countingDb(env.DB, counter);
+}
+
+function withRawBarrier(store: CacheStore, request: RunRequest, db: D1Database): CacheStore {
+  const barrier = request.rawBarrier;
+  if (!barrier) return store;
+  return { ...store, beginWrite: async (input) => { await store.beginWrite(input); await waitAtBarrier(db, barrier); } };
+}
+
+function primaryDatabase(request: RunRequest, store: CacheStore, counted: D1Database) {
   const source = request.outageProbe ? outageDatabase(request.outageProbe, request, counted) : counted;
-  const primary = request.dependencyScope ? createD1CacheRuntime(source, { store, databaseId:'primary', generation:'1', profile }) : source;
+  return request.dependencyScope ? createD1CacheRuntime(source, { store, databaseId:'primary', generation:'1', profile:runProfile() }) : source;
+}
+
+function controlRuntimeFor(request: RunRequest, env: Env) {
   const healthyControlStore = createDurableObjectStore(env.COORDINATOR, { name: (request.coordinatorName ?? 'test') + ':control' });
-  const controlStore = request.brokenDependency ? { ...healthyControlStore, inspectFences:async () => { throw new Error('dependency unavailable'); } } : healthyControlStore;
-  const rawControlStore: CacheStore = request.rawBarrier ? { ...controlStore, beginWrite: async (input) => { await controlStore.beginWrite(input); await waitAtBarrier(env.DB, request.rawBarrier!); } } : controlStore;
-  const control = createD1CacheRuntime(env.OTHER, { store: rawControlStore, databaseId:'control', generation:'1', profile });
-  const base = new PrismaClient({ adapter: new PrismaD1(primary) });
+  const controlStore: CacheStore = request.brokenDependency ? { ...healthyControlStore, inspectFences:async () => { throw new Error('dependency unavailable'); } } : healthyControlStore;
+  return createD1CacheRuntime(env.OTHER, { store: withRawBarrier(controlStore, request, env.DB), databaseId:'control', generation:'1', profile:runProfile() });
+}
+
+type PrimaryDatabase = ReturnType<typeof primaryDatabase>;
+type ControlRuntime = ReturnType<typeof controlRuntimeFor>;
+type RunParts = { request: RunRequest; env: Env; ctx: ExecutionContext; store: CacheStore; errors: string[]; counter: RunCounter; base: PrismaClient; primary: PrimaryDatabase; control: ControlRuntime };
+
+const pollAndGeneration = (request: RunRequest) => ({
+  ...(request.fillPollDelaysMs ? { fillPollDelaysMs: request.fillPollDelaysMs } : {}),
+  ...(request.generation ? { generation: request.generation } : {}),
+  ...(request.coordinationGeneration ? { coordinationGeneration: request.coordinationGeneration } : {}),
+});
+const leaseLimits = (request: RunRequest) => ({
+  ...(request.leaseMs ? { leaseMs: request.leaseMs } : {}),
+  ...(request.lockMs ? { lockMs: request.lockMs } : {}),
+  ...(request.maxValueBytes ? { maxValueBytes: request.maxValueBytes } : {}),
+});
+const shapeOption = (request: RunRequest) => (request.shape ? { shape: { default: request.shape } } : {});
+const waitUntilOption = (request: RunRequest, ctx: ExecutionContext) => (!request.disableWaitUntil ? { waitUntil: (promise: Promise<unknown>) => ctx.waitUntil(promise) } : {});
+
+function cacheExtensionFor({ request, env, ctx, store, errors }: RunParts) {
+  return createCacheExtension({
+    config: cacheConfig,
+    decimal: Prisma.Decimal,
+    enabled: request.enabled ?? true,
+    ...pollAndGeneration(request),
+    ...leaseLimits(request),
+    onError: (error, context) => errors.push(`${context}: ${error instanceof Error ? error.message : String(error)}`),
+    scope: request.scope ?? "",
+    ...shapeOption(request),
+    store,
+    unsafeTestHooks: hooksFor(request, env.DB),
+    ...waitUntilOption(request, ctx),
+  });
+}
+
+function innerClientFor({ request, base, counter }: RunParts) {
   const tenant = request.tenantName ? base.$extends(tenantFilter(request.tenantName)) : base;
-  const inside = request.innerProbe === "inside" ? tenant.$extends(innerProbe(counter)) : tenant;
-  const cached = request.dependencyScope ? withD1PrismaCache(inside, primary, cacheConfig, { scope:{ actor:request.dependencyScope }, dependencies:request.primaryOnly ? [primary] : [control] }, Prisma.Decimal) : inside.$extends(
-    createCacheExtension({
-      config: cacheConfig,
-      decimal: Prisma.Decimal,
-      enabled: request.enabled ?? true,
-      ...(request.fillPollDelaysMs ? { fillPollDelaysMs: request.fillPollDelaysMs } : {}),
-      ...(request.generation ? { generation: request.generation } : {}),
-      ...(request.coordinationGeneration ? { coordinationGeneration: request.coordinationGeneration } : {}),
-      ...(request.leaseMs ? { leaseMs: request.leaseMs } : {}),
-      ...(request.lockMs ? { lockMs: request.lockMs } : {}),
-      ...(request.maxValueBytes ? { maxValueBytes: request.maxValueBytes } : {}),
-      onError: (error, context) => errors.push(`${context}: ${error instanceof Error ? error.message : String(error)}`),
-      scope: request.scope ?? "",
-      ...(request.shape ? { shape: { default: request.shape } } : {}),
-      store,
-      unsafeTestHooks: hooksFor(request, env.DB),
-      ...(!request.disableWaitUntil ? { waitUntil: (promise: Promise<unknown>) => ctx.waitUntil(promise) } : {}),
-    }),
-  );
-  const client = request.innerProbe === "outside" ? cached.$extends(innerProbe(counter)) : cached;
-  const rawStore: CacheStore = request.rawBarrier ? {
-    ...store,
-    beginWrite: async (input) => { await store.beginWrite(input); await waitAtBarrier(env.DB, request.rawBarrier!); },
-  } : store;
-  const runEnv: Env = { ...env, OTHER: control, ...(request.fencedRaw ? { DB: fenceD1Writes(env.DB, { store: rawStore, generation: request.coordinationGeneration ?? '1', policy: { unfencedWriteTables: [] } }) } : {}) };
+  return request.innerProbe === "inside" ? tenant.$extends(innerProbe(counter)) : tenant;
+}
+
+function cachedClientFor(parts: RunParts, inside: ReturnType<typeof innerClientFor>) {
+  const { request, primary, control } = parts;
+  if (!request.dependencyScope) return inside.$extends(cacheExtensionFor(parts));
+  return withD1PrismaCache(inside, primary, cacheConfig, { scope:{ actor:request.dependencyScope }, dependencies:request.primaryOnly ? [primary] : [control] }, Prisma.Decimal);
+}
+
+function clientFor(parts: RunParts) {
+  const cached = cachedClientFor(parts, innerClientFor(parts));
+  return parts.request.innerProbe === "outside" ? cached.$extends(innerProbe(parts.counter)) : cached;
+}
+
+function runEnvFor(request: RunRequest, env: Env, control: ControlRuntime, rawStore: CacheStore): Env {
+  return { ...env, OTHER: control, ...(request.fencedRaw ? { DB: fenceD1Writes(env.DB, { store: rawStore, generation: request.coordinationGeneration ?? '1', policy: { unfencedWriteTables: [] } }) } : {}) };
+}
+
+async function executeStep(client: object, base: PrismaClient, env: Env, step: Step): Promise<{ error: string } | { value: unknown }> {
+  try {
+    return { value: describe(await runStep(client, base, env, step)) };
+  } catch (error) {
+    return { error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
+  }
+}
+
+const outageKey = (request: RunRequest) => request.outageInspect ?? request.outageProbe ?? '';
+
+function outageSnapshot(request: RunRequest) {
+  if (!(request.outageInspect || request.outageProbe)) return undefined;
+  return outageStates.get(outageKey(request));
+}
+
+async function run(request: RunRequest, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const counter: RunCounter = { inner: 0, statements: 0, cacheReads: 0, inspections: 0 };
+  const errors: string[] = [];
+  const store = runStoreFor(request, env, counter);
+  const primary = primaryDatabase(request, store, countingDb(env.DB, counter));
+  const control = controlRuntimeFor(request, env);
+  const base = new PrismaClient({ adapter: new PrismaD1(primary) });
+  const client = clientFor({ request, env, ctx, store, errors, counter, base, primary, control });
+  const runEnv = runEnvFor(request, env, control, withRawBarrier(store, request, env.DB));
   const results: Array<{ error: string } | { value: unknown }> = [];
   const started = Date.now();
-  for (const step of request.steps) {
-    try {
-      results.push({ value: describe(await runStep(client, base, runEnv, step)) });
-    } catch (error) {
-      results.push({ error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) });
-    }
-  }
+  for (const step of request.steps) results.push(await executeStep(client, base, runEnv, step));
   const elapsedMs = Date.now() - started;
-  return Response.json({ elapsedMs, errors, inner: counter.inner, results, statements: counter.statements, cacheReads: counter.cacheReads, inspections: counter.inspections, outage: request.outageInspect || request.outageProbe ? outageStates.get(request.outageInspect ?? request.outageProbe ?? '') : undefined }, { headers: { "cache-control": "no-store" } });
+  return Response.json({ elapsedMs, errors, inner: counter.inner, results, statements: counter.statements, cacheReads: counter.cacheReads, inspections: counter.inspections, outage: outageSnapshot(request) }, { headers: { "cache-control": "no-store" } });
 }
 
 const sessionOptions = { bindingNames:['DB'], bindingPrefixes:['SITE_'], databaseIdsEnv:'SESSION_IDS' };
@@ -332,35 +435,45 @@ function createSessionClient(database: D1Database, env: Env, beforeRead?: () => 
 }
 const sessionClients = new WeakMap<D1Database, ReturnType<typeof createSessionClient>>();
 const hookSessionClients = new WeakMap<D1Database, ReturnType<typeof createSessionClient>>();
-const sessionOperation = async (request: Request, env: Env & { SITE_alias: D1Database; SESSION_IDS: string }) => {
-  const hook = new URL(request.url).searchParams.has('hook');
+type SessionClient = ReturnType<typeof createSessionClient>;
+type SessionEnv = Env & { SITE_alias: D1Database; SESSION_IDS: string };
+
+function sessionClientFor(env: SessionEnv, hook: boolean): SessionClient {
   const clients = hook ? hookSessionClients : sessionClients;
-  let client = clients.get(env.DB);
-  if (!client) {
-    client = createSessionClient(env.DB, env, undefined, undefined, hook);
-    clients.set(env.DB, client);
-    sessionClientCount++;
-  }
-  const url = new URL(request.url);
-  const name = url.searchParams.get('name') ?? '';
-  if (request.method === 'POST') await client.user.create({ data:{ email:`${name}@example.test`, name } });
-  if (url.searchParams.has('page')) {
-    const [rows, count] = await Promise.all([client.user.findMany({ where:{ name } }), client.user.count({ where:{ name } })]);
-    return Response.json({ rows, count, sourceReads:sessionSourceReads, cacheHits:sessionCacheHits, cacheWrites:sessionCacheWrites });
-  }
-  if (url.searchParams.has('unique')) {
-    const scopedClient = client;
-    const getUnique = () => scopedClient.user.findUnique({ where:{ email:`${name}@example.test` } });
-    const getFirst = () => scopedClient.user.findFirst({ where:{ name } });
-    const [unique, first] = url.searchParams.has('sequential')
-      ? [await getUnique(), await getFirst()]
-      : await Promise.all([getUnique(), getFirst()]);
-    return Response.json({ unique, first, clientCount:sessionClientCount, cacheHits:sessionCacheHits });
-  }
+  const existing = clients.get(env.DB);
+  if (existing) return existing;
+  const client = createSessionClient(env.DB, env, undefined, undefined, hook);
+  clients.set(env.DB, client);
+  sessionClientCount++;
+  return client;
+}
+const sessionName = (url: URL) => url.searchParams.get('name') ?? '';
+async function sessionPage(client: SessionClient, name: string): Promise<Response> {
+  const [rows, count] = await Promise.all([client.user.findMany({ where:{ name } }), client.user.count({ where:{ name } })]);
+  return Response.json({ rows, count, sourceReads:sessionSourceReads, cacheHits:sessionCacheHits, cacheWrites:sessionCacheWrites });
+}
+async function sessionUnique(client: SessionClient, name: string, sequential: boolean): Promise<Response> {
+  const getUnique = () => client.user.findUnique({ where:{ email:`${name}@example.test` } });
+  const getFirst = () => client.user.findFirst({ where:{ name } });
+  const [unique, first] = sequential
+    ? [await getUnique(), await getFirst()]
+    : await Promise.all([getUnique(), getFirst()]);
+  return Response.json({ unique, first, clientCount:sessionClientCount, cacheHits:sessionCacheHits });
+}
+async function sessionRows(client: SessionClient, env: SessionEnv, name: string, withBatch: boolean): Promise<Response> {
   const rows = await client.user.findMany({ where:{ name } });
-  const batch = url.searchParams.has('batch') ? await client.$transaction([client.user.findMany({ where:{ name } }), client.user.count({ where:{ name } })]) : null;
+  const batch = withBatch ? await client.$transaction([client.user.findMany({ where:{ name } }), client.user.count({ where:{ name } })]) : null;
   const alias = await env.SITE_alias.prepare('SELECT COUNT(*) AS total FROM User WHERE name = ?').bind(name).first();
   return Response.json({ rows, batch, alias, clientCount:sessionClientCount, cacheHits:sessionCacheHits });
+}
+const sessionOperation = async (request: Request, env: SessionEnv) => {
+  const url = new URL(request.url);
+  const client = sessionClientFor(env, url.searchParams.has('hook'));
+  const name = sessionName(url);
+  if (request.method === 'POST') await client.user.create({ data:{ email:`${name}@example.test`, name } });
+  if (url.searchParams.has('page')) return sessionPage(client, name);
+  if (url.searchParams.has('unique')) return sessionUnique(client, name, url.searchParams.has('sequential'));
+  return sessionRows(client, env, name, url.searchParams.has('batch'));
 };
 const sessionHandler = wrapD1ReadSessionHandler(sessionOperation, sessionOptions);
 const primaryOnlySessionHandler = wrapD1ReadSessionHandler(sessionOperation, { ...sessionOptions, primaryOnlyBindings:['DB'] });
@@ -479,6 +592,8 @@ type AbortedWarmFixture = {
 };
 let abortedWarmFixture: AbortedWarmFixture | undefined;
 
+const isWarmAbortControl = (path: string) => path === '/warm-abort/trigger' || path === '/warm-abort/cancel';
+
 function createAbortedWarmFixture(env: Env): AbortedWarmFixture {
   let release!: () => void;
   const proceed = new Promise<void>((resolve) => { release = resolve; });
@@ -488,7 +603,7 @@ function createAbortedWarmFixture(env: Env): AbortedWarmFixture {
   let held = false;
   const origin = wrapD1ReadSessionHandler(async (request: Request, value: Env & { SESSION_IDS:string }) => {
     const path = new URL(request.url).pathname;
-    if (path === '/warm-abort/trigger' || path === '/warm-abort/cancel') {
+    if (isWarmAbortControl(path)) {
       limitReadResponseLeaseUntil(Date.now() + 5000);
       return Response.json({ ok:true });
     }
@@ -526,40 +641,62 @@ function createAbortedWarmFixture(env: Env): AbortedWarmFixture {
   return state;
 }
 
+type RouteHandler = (request: Request, env: Env, ctx: ExecutionContext, url: URL) => Response | Promise<Response | undefined> | Promise<Response> | undefined;
+
+const warmAbortStatus: RouteHandler = () => Response.json({ entered: warmAbortEntered(), batchDone: warmAbortBatchDone() });
+const warmAbortEntered = () => abortedWarmFixture?.entered ?? false;
+const warmAbortBatchDone = () => abortedWarmFixture?.settled.has(1) ?? false;
+const warmAbortRelease: RouteHandler = () => { abortedWarmFixture?.release(); return Response.json({ ok:true }); };
+const warmAbortTrigger: RouteHandler = (request, env, ctx) => {
+  abortedWarmFixture = createAbortedWarmFixture(env);
+  return abortedWarmFixture.fetch(request, ctx);
+};
+const warmAbortFetch: RouteHandler = (request, _env, ctx) => {
+  if (!abortedWarmFixture) return new Response(null, { status:400 });
+  return abortedWarmFixture.fetch(request, ctx);
+};
+const sessionRoute: RouteHandler = (request, env, ctx) => {
+  const strict = request.headers.get('x-cache-test-primary-only') === '1';
+  if (strict && D1_PRIMARY_ONLY_BINDINGS_SUPPORTED !== true) throw new Error('Built package lacks strict-primary session capability');
+  const handler = strict ? primaryOnlySessionHandler : sessionHandler;
+  return handler(request, { ...env, SITE_alias:env.DB, SESSION_IDS:JSON.stringify({ DB:'00000000-0000-0000-0000-000000000001', SITE_alias:'00000000-0000-0000-0000-000000000001' }) }, ctx);
+};
+const isolateRoute: RouteHandler = () => {
+  isolateId ??= crypto.randomUUID();
+  return Response.json({ isolateId });
+};
+async function barrierState(db: D1Database, name: string): Promise<string | null> {
+  const row = await db.prepare("SELECT state FROM Barrier WHERE name = ?").bind(name).first<{ state: string }>();
+  return row?.state ?? null;
+}
+const barrierRoute: RouteHandler = async (request, env, _ctx, url) => {
+  const name = url.searchParams.get("name") ?? "";
+  if (request.method === "POST") {
+    await env.DB.prepare("INSERT OR REPLACE INTO Barrier (name, state) VALUES (?, 'released')").bind(name).run();
+  }
+  return Response.json({ state: await barrierState(env.DB, name) });
+};
+const runRoute: RouteHandler = async (request, env, ctx) => (request.method === "POST" ? run(await request.json<RunRequest>(), env, ctx) : undefined);
+
+const exactRoutes = new Map<string, RouteHandler>([
+  ['/warm-abort/status', warmAbortStatus],
+  ['/warm-abort/release', warmAbortRelease],
+  ['/warm-abort/trigger', warmAbortTrigger],
+  ['/session-pending-write-race', (_request, env, ctx) => sessionPendingWriteRace(env, ctx)],
+  ['/session-warm-write-race', (_request, env, ctx) => sessionWarmWriteRace(env, ctx)],
+  ['/session', sessionRoute],
+  ['/isolate', isolateRoute],
+  ['/barrier', barrierRoute],
+  ['/run', runRoute],
+]);
+
+const routeFor = (pathname: string): RouteHandler | undefined => exactRoutes.get(pathname) ?? (pathname.startsWith('/warm-abort/') ? warmAbortFetch : undefined);
+
+const smokeForbidden = (request: Request, env: Env) => env.SMOKE_TOKEN !== undefined && request.headers.get("x-smoke-token") !== env.SMOKE_TOKEN;
+
 export async function handle(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-  if (env.SMOKE_TOKEN !== undefined && request.headers.get("x-smoke-token") !== env.SMOKE_TOKEN) {
-    return new Response("forbidden", { status: 403 });
-  }
+  if (smokeForbidden(request, env)) return new Response("forbidden", { status: 403 });
   const url = new URL(request.url);
-  if (url.pathname === '/warm-abort/status') return Response.json({ entered:abortedWarmFixture?.entered ?? false, batchDone:abortedWarmFixture?.settled.has(1) ?? false });
-  if (url.pathname === '/warm-abort/release') { abortedWarmFixture?.release(); return Response.json({ ok:true }); }
-  if (url.pathname === '/warm-abort/trigger') abortedWarmFixture = createAbortedWarmFixture(env);
-  if (url.pathname.startsWith('/warm-abort/')) {
-    if (!abortedWarmFixture) return new Response(null, { status:400 });
-    return abortedWarmFixture.fetch(request, ctx);
-  }
-  if (url.pathname === '/session-pending-write-race') return sessionPendingWriteRace(env, ctx);
-  if (url.pathname === '/session-warm-write-race') return sessionWarmWriteRace(env, ctx);
-  if (url.pathname === '/session') {
-    const strict = request.headers.get('x-cache-test-primary-only') === '1';
-    if (strict && D1_PRIMARY_ONLY_BINDINGS_SUPPORTED !== true) throw new Error('Built package lacks strict-primary session capability');
-    const handler = strict ? primaryOnlySessionHandler : sessionHandler;
-    return handler(request, { ...env, SITE_alias:env.DB, SESSION_IDS:JSON.stringify({ DB:'00000000-0000-0000-0000-000000000001', SITE_alias:'00000000-0000-0000-0000-000000000001' }) }, ctx);
-  }
-  if (url.pathname === "/isolate") {
-    isolateId ??= crypto.randomUUID();
-    return Response.json({ isolateId });
-  }
-  if (url.pathname === "/barrier") {
-    const name = url.searchParams.get("name") ?? "";
-    if (request.method === "POST") {
-      await env.DB.prepare("INSERT OR REPLACE INTO Barrier (name, state) VALUES (?, 'released')").bind(name).run();
-    }
-    const row = await env.DB.prepare("SELECT state FROM Barrier WHERE name = ?").bind(name).first<{ state: string }>();
-    return Response.json({ state: row?.state ?? null });
-  }
-  if (url.pathname === "/run" && request.method === "POST") {
-    return run(await request.json<RunRequest>(), env, ctx);
-  }
-  return new Response("not found", { status: 404 });
+  const response = await routeFor(url.pathname)?.(request, env, ctx, url);
+  return response ?? new Response("not found", { status: 404 });
 }

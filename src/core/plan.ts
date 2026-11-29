@@ -130,45 +130,49 @@ function updateNestedItems(write: NestedRelationWrite, items: unknown[]): void {
     }
   }
 }
+type NestedHandler = (write: NestedRelationWrite, items: unknown[]) => void;
+
+function touchEntityOrWide(write: NestedRelationWrite, items: unknown[]): void {
+  const { ctx, target } = write;
+  items.forEach((item) => (isPlainRecord(item) ? touchEntity(ctx, target, item) : touchWide(ctx, target)));
+}
+
+const NESTED_HANDLERS: Record<string, NestedHandler> = {
+  create: (write, items) => items.forEach(write.recurse),
+  createMany: () => undefined,
+  connect: (write, items) => items.forEach((item) => touchEntity(write.ctx, write.target, item)),
+  connectOrCreate: connectOrCreateItems,
+  disconnect: touchEntityOrWide,
+  delete: (write, items) => {
+    touchEntityOrWide(write, items);
+    touchReferencing(write.ctx, write.target);
+  },
+  deleteMany: (write) => {
+    touchWide(write.ctx, write.target);
+    touchReferencing(write.ctx, write.target);
+  },
+  update: updateNestedItems,
+  upsert: updateNestedItems,
+};
+
+const nestedHandlerFor = (op: string): NestedHandler | undefined =>
+  Object.hasOwn(NESTED_HANDLERS, op) ? NESTED_HANDLERS[op] : undefined;
+
+function defaultNestedOperation(write: NestedRelationWrite, items: unknown[]): void {
+  const { ctx, target } = write;
+  touchWide(ctx, target);
+  for (const item of items) if (isPlainRecord(item)) touchReferencingIfKeyChanges(ctx, target, item.data);
+}
+
 function nestedOperation(write: NestedRelationWrite, op: string, value: unknown): void {
-  const { ctx, model, relation, target, recurse } = write;
+  const { ctx, model, relation, target } = write;
   const items = asItems(value);
   if (relation.oneToOne === true && ONE_TO_ONE_REPARENTING_OPS.has(op)) {
     touchWide(ctx, target);
     touchWide(ctx, model);
   }
   if (FOREIGN_KEY_CHANGING_OPS.has(op)) widenIfForeignKeyReferenced(ctx, model, relation);
-  switch (op) {
-    case "create":
-      items.forEach(recurse);
-      break;
-    case "createMany":
-      break;
-    case "connect":
-      items.forEach((item) => touchEntity(ctx, target, item));
-      break;
-    case "connectOrCreate":
-      connectOrCreateItems(write, items);
-      break;
-    case "disconnect":
-      items.forEach((item) => (isPlainRecord(item) ? touchEntity(ctx, target, item) : touchWide(ctx, target)));
-      break;
-    case "delete":
-      items.forEach((item) => (isPlainRecord(item) ? touchEntity(ctx, target, item) : touchWide(ctx, target)));
-      touchReferencing(ctx, target);
-      break;
-    case "deleteMany":
-      touchWide(ctx, target);
-      touchReferencing(ctx, target);
-      break;
-    case "update":
-    case "upsert":
-      updateNestedItems(write, items);
-      break;
-    default:
-      touchWide(ctx, target);
-      for (const item of items) if (isPlainRecord(item)) touchReferencingIfKeyChanges(ctx, target, item.data);
-  }
+  (nestedHandlerFor(op) ?? defaultNestedOperation)(write, items);
 }
 
 function nestedWrites(ctx: PlanContext, model: string, data: unknown, depth: number): void {

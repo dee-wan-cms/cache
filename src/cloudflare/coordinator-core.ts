@@ -233,11 +233,8 @@ export function createCoordinatorCore(sql: SqlLike, newToken: () => string, tran
     }
   }
 
-  function collectFences(now: number): void {
-    const cursor = rows("SELECT updated_at, fence FROM gc_cursor WHERE id = 1")[0];
-    const after = Number(cursor?.updated_at ?? -1);
-    const afterFence = String(cursor?.fence ?? "");
-    const batch = rows(
+  function selectFenceBatch(after: number, afterFence: string, now: number): Row[] {
+    return rows(
       `SELECT fence, updated_at, epoch,
          EXISTS (SELECT 1 FROM entry_fences WHERE entry_fences.fence = fences.fence) AS in_entries,
          EXISTS (SELECT 1 FROM leases WHERE leases.fence = fences.fence) AS in_leases
@@ -251,6 +248,9 @@ export function createCoordinatorCore(sql: SqlLike, newToken: () => string, tran
       "e;",
       FENCE_COLLECT_LIMIT,
     );
+  }
+
+  function deleteUnusedFences(batch: Row[]): void {
     const deletable = batch.filter((row) => Number(row.in_entries) === 0 && Number(row.in_leases) === 0);
     for (const chunk of chunks(deletable.map((row) => String(row.fence)))) {
       sql.exec(`DELETE FROM fences WHERE fence IN (${placeholders(chunk.length)})`, ...chunk);
@@ -259,6 +259,14 @@ export function createCoordinatorCore(sql: SqlLike, newToken: () => string, tran
     if (highestDeletedEpoch > 0) {
       sql.exec("UPDATE meta SET value = MAX(value, ?) WHERE key = 'gc_watermark'", highestDeletedEpoch);
     }
+  }
+
+  function collectFences(now: number): void {
+    const cursor = rows("SELECT updated_at, fence FROM gc_cursor WHERE id = 1")[0];
+    const after = Number(cursor?.updated_at ?? -1);
+    const afterFence = String(cursor?.fence ?? "");
+    const batch = selectFenceBatch(after, afterFence, now);
+    deleteUnusedFences(batch);
     const last = batch[batch.length - 1];
     const [nextAt, nextFence] = batch.length < FENCE_COLLECT_LIMIT || !last ? [-1, ""] : [Number(last.updated_at), String(last.fence)];
     if (nextAt !== after || nextFence !== afterFence) {
@@ -287,22 +295,66 @@ export function createCoordinatorCore(sql: SqlLike, newToken: () => string, tran
   }
 
   function readEntry(request: ReadRequest, now: number, entry: Row | undefined, lockLive: boolean): ReadResponse | null {
-    if (entry && Number(entry.expires_at) > now) {
-      const snapshot = parseSnapshot(String(entry.snapshot));
-      const current = epochs([...request.fences, ...Object.keys(snapshot ?? {})]);
-      if (snapshot && matches(snapshot, current) && String(entry.value) !== request.rejectValue) {
-        const refreshable =
-          request.refresh === true && now >= Number(entry.soft_expires_at) && !lockLive && !pending(request.fences, now);
-        return {
-          epochs: Object.fromEntries(request.fences.map((fence) => [fence, current[fence] ?? 0])),
-          freshUntil: Math.min(Number(entry.soft_expires_at), Number(entry.expires_at)),
-          kind: "hit",
-          refreshToken: refreshable ? writeLock(request.key, request.lockMs, now, "refresh") : null,
-          value: String(entry.value),
-        };
-      }
+    if (!entry || !(Number(entry.expires_at) > now)) return null;
+    const snapshot = parseSnapshot(String(entry.snapshot));
+    const current = epochs([...request.fences, ...Object.keys(snapshot ?? {})]);
+    if (!snapshot || !matches(snapshot, current) || String(entry.value) === request.rejectValue) return null;
+    return {
+      epochs: Object.fromEntries(request.fences.map((fence) => [fence, current[fence] ?? 0])),
+      freshUntil: Math.min(Number(entry.soft_expires_at), Number(entry.expires_at)),
+      kind: "hit",
+      refreshToken: isRefreshable(request, entry, lockLive, now) ? writeLock(request.key, request.lockMs, now, "refresh") : null,
+      value: String(entry.value),
+    };
+  }
+
+  function isRefreshable(request: ReadRequest, entry: Row, lockLive: boolean, now: number): boolean {
+    return request.refresh === true && now >= Number(entry.soft_expires_at) && !lockLive && !pending(request.fences, now);
+  }
+
+  function lockedMiss(request: ReadRequest, now: number, liveLock: Row): ReadResponse {
+    return { kind: "miss", epochs: epochs(request.fences), lockHeldForMs: Math.max(0, now - Number(liveLock.acquired_at)), lockToken: null, pending: pending(request.fences, now) };
+  }
+
+  function fillMiss(request: ReadRequest, now: number, fillLock: Row | undefined): ReadResponse {
+    const isPending = pending(request.fences, now);
+    return {
+      epochs: epochs(request.fences),
+      kind: "miss",
+      lockHeldForMs: fillLock ? Math.max(0, now - Number(fillLock.acquired_at)) : null,
+      lockToken: isPending || fillLock ? null : writeLock(request.key, request.lockMs, now, "fill"),
+      pending: isPending,
+    };
+  }
+
+  function readMiss(request: ReadRequest, now: number, entry: Row | undefined, liveLock: Row | undefined): ReadResponse {
+    if (entry && liveLock && request.rejectValue === String(entry.value)) return lockedMiss(request, now, liveLock);
+    if (entry) deleteEntries([request.key]);
+    return fillMiss(request, now, liveLock?.kind !== "refresh" ? liveLock : undefined);
+  }
+
+  function unstorableReason(request: WriteRequest, lock: Row): "invalid" | "fence" | null {
+    const oversize = !isKey(request.key) || request.ttlMs > MAX_TTL_MS || byteLength(request.value) > MAX_VALUE_BYTES;
+    if (oversize) return "invalid";
+    const capturedMissing = Object.values(request.snapshot).some((epoch) => epoch === 0);
+    if (capturedMissing && Number(lock.seq) < metaValue("gc_watermark")) return "fence";
+    return snapshotValid(request.snapshot) ? null : "fence";
+  }
+
+  function storeEntry(request: WriteRequest, snapshotText: string, size: number, now: number): void {
+    sql.exec(
+      "INSERT INTO entries (key, value, snapshot, soft_expires_at, expires_at, size) VALUES (?, ?, ?, ?, ?, ?)",
+      request.key,
+      request.value,
+      snapshotText,
+      now + Math.min(request.softTtlMs, request.ttlMs),
+      now + request.ttlMs,
+      size,
+    );
+    sql.exec("UPDATE meta SET value = value + ? WHERE key = 'entry_bytes'", size);
+    for (const fence of Object.keys(request.snapshot)) {
+      sql.exec("INSERT INTO entry_fences (fence, key) VALUES (?, ?)", fence, request.key);
     }
-    return null;
   }
 
   return {
@@ -359,20 +411,7 @@ export function createCoordinatorCore(sql: SqlLike, newToken: () => string, tran
         const lockLive = lock !== undefined && Number(lock.expires_at) > now;
         const hit = readEntry(request, now, entry, lockLive);
         if (hit) return hit;
-        if (entry && request.rejectValue === String(entry.value) && lockLive) {
-          return { kind: "miss", epochs: epochs(request.fences), lockHeldForMs: Math.max(0, now - Number(lock.acquired_at)), lockToken: null, pending: pending(request.fences, now) };
-        }
-        if (entry) deleteEntries([request.key]);
-        const isPending = pending(request.fences, now);
-        const heldByFill = lockLive && lock.kind !== "refresh";
-        const lockToken = isPending || heldByFill ? null : writeLock(request.key, request.lockMs, now, "fill");
-        return {
-          epochs: epochs(request.fences),
-          kind: "miss",
-          lockHeldForMs: heldByFill ? Math.max(0, now - Number(lock.acquired_at)) : null,
-          lockToken,
-          pending: isPending,
-        };
+        return readMiss(request, now, entry, lockLive ? lock : undefined);
       });
     },
 
@@ -397,26 +436,11 @@ export function createCoordinatorCore(sql: SqlLike, newToken: () => string, tran
         sql.exec("DELETE FROM locks WHERE key = ?", request.key);
         const snapshotText = JSON.stringify(request.snapshot);
         const size = byteLength(request.value) + snapshotText.length + request.key.length;
-        const oversize = !isKey(request.key) || request.ttlMs > MAX_TTL_MS || byteLength(request.value) > MAX_VALUE_BYTES;
-        if (oversize) return { ok: false, reason: "invalid" };
-        const capturedMissing = Object.values(request.snapshot).some((epoch) => epoch === 0);
-        if (capturedMissing && Number(lock.seq) < metaValue("gc_watermark")) return { ok: false, reason: "fence" };
-        if (!snapshotValid(request.snapshot)) return { ok: false, reason: "fence" };
+        const reason = unstorableReason(request, lock);
+        if (reason) return { ok: false, reason };
         deleteEntries([request.key]);
         if (!makeRoom(size)) return { ok: false, reason: "full" };
-        sql.exec(
-          "INSERT INTO entries (key, value, snapshot, soft_expires_at, expires_at, size) VALUES (?, ?, ?, ?, ?, ?)",
-          request.key,
-          request.value,
-          snapshotText,
-          now + Math.min(request.softTtlMs, request.ttlMs),
-          now + request.ttlMs,
-          size,
-        );
-        sql.exec("UPDATE meta SET value = value + ? WHERE key = 'entry_bytes'", size);
-        for (const fence of Object.keys(request.snapshot)) {
-          sql.exec("INSERT INTO entry_fences (fence, key) VALUES (?, ?)", fence, request.key);
-        }
+        storeEntry(request, snapshotText, size, now);
         sweep(now);
         return { ok: true };
       });

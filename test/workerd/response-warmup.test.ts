@@ -3,6 +3,17 @@ import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 import { resolve } from 'node:path';
 
+const withTimeout = (message: string) => async <T>(task: Promise<T>): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { return await Promise.race([task, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error(message)), 3000); })]); }
+  finally { if (timer !== undefined) clearTimeout(timer); }
+};
+const workerStarted = (state: unknown): boolean => !!state && typeof state === 'object' && Reflect.get(state, 'started') === 1;
+const sessionRootCount = (state: unknown): unknown => {
+  const roots: unknown = state && typeof state === 'object' ? Reflect.get(state, 'roots') : null;
+  return roots && typeof roots === 'object' ? Reflect.get(roots, 'session=a') : undefined;
+};
+
 const source = `
 import { wrapReadResponseLease, limitReadResponseLeaseUntil } from './response-lease';
 const calls = [];
@@ -135,25 +146,16 @@ it('returns native foreground responses while another request owns a held warm r
   if (!output) throw Error('bundle missing');
   const worker = new Miniflare({ modules:true, script:output.text, compatibilityDate:'2026-01-01', compatibilityFlags:['nodejs_compat'], d1Databases:['DB'] });
   const fetch = (actor: string) => worker.dispatchFetch('https://cache.test/api/root', { headers:{ cookie:`session=${actor}`, 'x-site-id':'one' } });
-  const within = async <T>(task: Promise<T>): Promise<T> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try { return await Promise.race([task, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error('foreground response did not return')), 3000); })]); }
-    finally { if (timer !== undefined) clearTimeout(timer); }
-  };
+  const within = withTimeout('foreground response did not return');
   try {
     const first = await within(fetch('a'));
     expect(await within(first.json())).toEqual({ actor:'session=a', value:1 });
     let started = false;
     for (let attempt = 0; attempt < 200 && !started; attempt++) {
-      const state: unknown = await (await worker.dispatchFetch('https://cache.test/state')).json();
-      started = !!state && typeof state === 'object' && Reflect.get(state, 'started') === 1;
+      started = workerStarted(await (await worker.dispatchFetch('https://cache.test/state')).json());
     }
     expect(started).toBe(true);
-    const rootCount = async () => {
-      const state: unknown = await (await worker.dispatchFetch('https://cache.test/state')).json();
-      const roots: unknown = state && typeof state === 'object' ? Reflect.get(state, 'roots') : null;
-      return roots && typeof roots === 'object' ? Reflect.get(roots, 'session=a') : undefined;
-    };
+    const rootCount = async () => sessionRootCount(await (await worker.dispatchFetch('https://cache.test/state')).json());
     let hits = 0;
     for (let attempt = 0; attempt < 10 && hits < 3; attempt++) {
       const before = await rootCount();
@@ -179,11 +181,7 @@ it('returns foreground HTTP responses and cache hits while a warm read is held',
   const worker = new Miniflare({ modules:true, script:output.text, compatibilityDate:'2026-01-01', compatibilityFlags:['nodejs_compat'], d1Databases:['DB'] });
   const base = await worker.ready;
   const fetchPath = (path: string, actor?: string) => fetch(new URL(path, base), { headers:actor ? { cookie:`session=${actor}`, 'x-site-id':'one' } : {} });
-  const within = async <T>(task: Promise<T>): Promise<T> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try { return await Promise.race([task, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(Error('HTTP foreground response did not return')), 3000); })]); }
-    finally { if (timer !== undefined) clearTimeout(timer); }
-  };
+  const within = withTimeout('HTTP foreground response did not return');
   const state = async () => {
     const value: unknown = await (await within(fetchPath('/state'))).json();
     if (!value || typeof value !== 'object') throw Error('invalid worker state');

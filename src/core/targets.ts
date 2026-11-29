@@ -53,9 +53,13 @@ function walkFilter(walk: Walk, model: string, value: unknown, depth: number): b
   return true;
 }
 
+function countSelection(count: unknown): Record<string, unknown> | null {
+  return isPlainRecord(count) && isPlainRecord(count.select) ? count.select : null;
+}
+
 function walkCount(walk: Walk, model: string, count: unknown, depth: number): boolean {
   if (count === undefined) return true;
-  const select = isPlainRecord(count) && isPlainRecord(count.select) ? count.select : null;
+  const select = countSelection(count);
   for (const relation of walk.graph[model] ?? []) {
     const selected = select ? select[relation.fieldName] : count;
     if (!selected) continue;

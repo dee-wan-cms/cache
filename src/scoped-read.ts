@@ -20,10 +20,47 @@ const defaultPending = new Map<string, PendingRefresh>();
 const cachePending = new WeakMap<object, Map<string, PendingRefresh>>();
 let pendingCount = 0;
 
+function safeIntegerWithin(value: number, min: number, max: number): boolean {
+  return Number.isSafeInteger(value) && value >= min && value <= max;
+}
 function validScopedLimits(namespace: string, ttlMs: number, maxTtlMs: number, maxBytes: number): boolean {
-  if (!Number.isSafeInteger(maxTtlMs) || maxTtlMs < 1 || maxTtlMs > 300_000 || !Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > maxTtlMs) return false;
-  if (typeof namespace !== 'string' || !namespace.trim() || !Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_REGIONAL_VALUE_BYTES) return false;
-  return true;
+  if (!safeIntegerWithin(maxTtlMs, 1, 300_000) || !safeIntegerWithin(ttlMs, 1, maxTtlMs)) return false;
+  return typeof namespace === 'string' && !!namespace.trim() && safeIntegerWithin(maxBytes, 1, MAX_REGIONAL_VALUE_BYTES);
+}
+type RegionalCache = ReturnType<typeof createRegionalCache>;
+type RefreshOption<T> = NonNullable<ScopedReadOptions<T>['refresh']>;
+type RefreshStart<T> = { pending: Map<string, PendingRefresh>; cacheKey: string; refresh: RefreshOption<T>; regional: RegionalCache; validate: ScopedReadOptions<T>['validate']; ttlMs: number; now: () => number };
+
+function refreshWindowOpen(refresh: RefreshOption<unknown>, ttlMs: number, expires: number, now: () => number): boolean {
+  return Number.isSafeInteger(refresh.aheadMs) && refresh.aheadMs > 0 && refresh.aheadMs <= ttlMs && expires - now() <= refresh.aheadMs;
+}
+function startRefresh<T>({ pending, cacheKey, refresh, regional, validate, ttlMs, now }: RefreshStart<T>): void {
+  const owner: PendingRefresh = { valid:true };
+  pending.set(cacheKey, owner);
+  pendingCount++;
+  let accepted = false;
+  const task = Promise.resolve().then(async () => {
+    if (!accepted) return;
+    const started = now();
+    const value = await refresh.load();
+    if (owner.valid && validate(value)) {
+      owner.put = regional.regionalWrite(cacheKey, ttlMs, started, value);
+      await owner.put;
+    }
+  }).catch(() => {}).finally(() => {
+    if (pending.get(cacheKey) === owner) pending.delete(cacheKey);
+    pendingCount--;
+  });
+  try { refresh.waitUntil(task); accepted = true; } catch { /* A declined task never starts its loader. */ }
+}
+function fillInvalid(fill: LocalFill | undefined): boolean {
+  return !!fill && !fill.valid;
+}
+async function olderPutTimedOut(put: Promise<void>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settled = await Promise.race([put.then(() => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 1000); })]);
+  if (timer !== undefined) clearTimeout(timer);
+  return !settled;
 }
 function scopedRetryValue<T>(retry: { value:unknown; expires:number } | null, validate: (value: unknown) => value is T): { value:T } | null {
   try {
@@ -51,25 +88,8 @@ export async function cacheReadValue<T>(options: ScopedReadOptions<T>, load: () 
   }
   const refreshCached = (entry: { value:unknown; expires:number }): void => {
     const refresh = options.refresh;
-    if (cacheKey && refresh && Number.isSafeInteger(refresh.aheadMs) && refresh.aheadMs > 0 && refresh.aheadMs <= ttlMs && entry.expires - now() <= refresh.aheadMs && !pending.has(cacheKey) && !localFills.has(capturedCache, cacheKey) && pendingCount < 1024) {
-      const owner: PendingRefresh = { valid:true };
-      pending.set(cacheKey, owner);
-      pendingCount++;
-      let accepted = false;
-      const task = Promise.resolve().then(async () => {
-        if (!accepted) return;
-        const started = now();
-        const value = await refresh.load();
-        if (owner.valid && validate(value)) {
-          owner.put = regional.regionalWrite(cacheKey, ttlMs, started, value);
-          await owner.put;
-        }
-      }).catch(() => {}).finally(() => {
-        if (pending.get(cacheKey) === owner) pending.delete(cacheKey);
-        pendingCount--;
-      });
-      try { refresh.waitUntil(task); accepted = true; } catch { /* A declined task never starts its loader. */ }
-    }
+    if (!cacheKey || !refresh || !refreshWindowOpen(refresh, ttlMs, entry.expires, now) || pending.has(cacheKey) || localFills.has(capturedCache, cacheKey) || pendingCount >= 1024) return;
+    startRefresh({ pending, cacheKey, refresh, regional, validate, ttlMs, now });
   };
   try {
     if (cached && validate(cached.value)) {
@@ -103,26 +123,23 @@ export async function cacheReadValue<T>(options: ScopedReadOptions<T>, load: () 
       throw error;
     }
   };
+  const writeSource = async ({ value, fill, bypassWrite, older, started }: Extract<ScopedSource<T>, { kind:'source' }>): Promise<void> => {
+    if (bypassWrite || fillInvalid(fill) || !validate(value)) return;
+    if (older?.put && await olderPutTimedOut(older.put)) return;
+    if (fillInvalid(fill)) return;
+    if (fill) fill.putting = true;
+    await regional.regionalWrite(cacheKey, ttlMs, started, value);
+  };
   const fillValue = async (): Promise<T> => {
     const source = await loadSource();
     if (source.kind === 'cached') return source.value;
-    const { value, fill, bypassWrite, older, started } = source;
     try {
-      if (bypassWrite || (fill && !fill.valid) || !validate(value)) return value;
-      if (older?.put) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const settled = await Promise.race([older.put.then(() => true), new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), 1000); })]);
-        if (timer !== undefined) clearTimeout(timer);
-        if (!settled) return value;
-      }
-      if (fill && !fill.valid) return value;
-      if (fill) fill.putting = true;
-      await regional.regionalWrite(cacheKey, ttlMs, started, value);
+      await writeSource(source);
     } catch { /* Validation failure must not change the source result. */ }
     finally {
-      if (fill && cacheKey) localFills.release(capturedCache, cacheKey, fill);
+      if (source.fill && cacheKey) localFills.release(capturedCache, cacheKey, source.fill);
     }
-    return value;
+    return source.value;
   };
   return fillValue();
 }

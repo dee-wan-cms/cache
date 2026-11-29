@@ -8,6 +8,7 @@ import { d1CacheRuntime, type D1CacheRuntime } from './runtime';
 import { regionalKey, regionalRead, regionalWrite } from './regional';
 import { limitRegionalDataUntil } from './regional-deadline';
 import { wrapD1SessionCacheValue, unwrapD1SessionCacheValue, advanceD1SessionBookmarks, d1SessionBookmarkFloor, trackD1SessionSource, runPrimaryD1SessionSource } from './session';
+import type { ReadRequest, ReadResponse } from '../core/types';
 
 const FENCES = ['g'];
 const MAX_IDENTITY_BYTES = 32_768;
@@ -101,107 +102,189 @@ export function cacheD1Read<T>(database: D1Database, options: D1ReadOptions<T>, 
   return cacheD1ReadInternal(database, options, load, false);
 }
 
+type FillHit = Extract<ReadResponse, { kind:'hit' }>;
+type FillMiss = Extract<ReadResponse, { kind:'miss' }>;
+
+interface ReadRun<T> {
+  database: D1Database;
+  options: D1ReadOptions<T>;
+  load: () => Promise<T>;
+  primary: D1CacheRuntime;
+  runtimes: D1CacheRuntime[];
+  regionalIdentities: unknown[][];
+  ttlPolicy: ReturnType<typeof readTtlPolicy>['ttlPolicy'];
+  ttl: number;
+  source: () => Promise<T>;
+  regional: string | null;
+  started: number;
+  fallbackOwner: boolean;
+  pendingOwner: boolean;
+  waitDeadline?: number;
+}
+
+interface Coordination<T> {
+  run: ReadRun<T>;
+  snapshot: Snapshot[];
+  key: string;
+  request: ReadRequest;
+  deadline: number;
+  localIdentity: object;
+  localKey: string;
+}
+
+function readableRuntime(primary: D1CacheRuntime | undefined, policy: ReturnType<typeof readTtlPolicy>, options: { scope: unknown; key: unknown }): primary is D1CacheRuntime {
+  return !!primary && primary.readsEnabled && validReadTtl(policy) && validReadIdentity(options);
+}
+
+function regionalReadKey<T>(options: D1ReadOptions<T>, ttlPolicy: ReadRun<T>['ttlPolicy'], regionalIdentities: unknown[][]): Promise<string | null> | null {
+  if (!regionalIdentities.every((identity) => identity[3])) return null;
+  return regionalKey(options.regionalTtlMs, ['d1-read', d1SessionBookmarkFloor() ? 'session-v1' : null, options.regionalTtlMs, regionalIdentities, options.scope, options.key, ...ttlPolicy]);
+}
+
+function d1ReadIdentity<T>(primary: D1CacheRuntime, snapshot: readonly Snapshot[], options: D1ReadOptions<T>, ttlPolicy: ReadRun<T>['ttlPolicy']): string | null {
+  try {
+    const identity = stableStringify(['d1-read-v1', d1SessionBookmarkFloor() ? 'session-v1' : null, primary.databaseId, primary.generation, options.scope, options.key, snapshot.map(({ runtime, epoch }) => [runtime.databaseId, runtime.generation, epoch]), ...ttlPolicy]);
+    return new TextEncoder().encode(identity).byteLength > MAX_IDENTITY_BYTES ? null : identity;
+  } catch { return null; }
+}
+
+async function d1ReadKey(identity: string): Promise<string | null> {
+  try { return `d1:${await sha256Hex(identity)}`; } catch { return null; }
+}
+
+const retryRead = <T>(run: ReadRun<T>, fallbackOwner: boolean, deadline: number, pendingOwner = false): Promise<T> =>
+  cacheD1ReadInternal(run.database, run.options, run.load, fallbackOwner, deadline, pendingOwner);
+
+const isFillOwner = <T>(run: ReadRun<T>): boolean => run.fallbackOwner || run.pendingOwner;
+
+async function unavailableRead<T>(run: ReadRun<T>): Promise<T> {
+  const { primary, options, ttlPolicy, regionalIdentities, waitDeadline } = run;
+  if (isFillOwner(run)) {
+    if (waitDeadline !== undefined && Date.now() >= waitDeadline) throw new CacheFillTimeoutError();
+    return run.source();
+  }
+  let fallbackKey: string;
+  try { fallbackKey = `dependency:${await sha256Hex(stableStringify([primary.databaseId, primary.generation, regionalIdentities, options.scope, options.key, ...ttlPolicy]))}`; }
+  catch { return run.source(); }
+  const deadline = waitDeadline ?? Date.now() + 30_000;
+  const remaining = remainingFillWait(deadline);
+  return localFillOwner(primary.store.coordinationIdentity ?? primary.store, fallbackKey, remaining, () => retryRead(run, true, deadline));
+}
+
+function fallbackFresh<T>(c: Coordination<T>): Promise<T> {
+  const remaining = remainingFillWait(c.deadline);
+  if (isFillOwner(c.run)) return c.run.source();
+  return localFillOwner(c.localIdentity, `${c.localKey}:fresh`, remaining, () => retryRead(c.run, true, c.deadline));
+}
+
+function pendingFresh<T>(c: Coordination<T>): Promise<T> {
+  if (isFillOwner(c.run)) return c.run.source();
+  const remaining = remainingFillWait(c.deadline);
+  return localFillOwner(c.localIdentity, `${c.localKey}:fresh`, remaining, () => retryRead(c.run, false, c.deadline, true));
+}
+
+async function waitForFillOrNull<T>(c: Coordination<T>, request: ReadRequest): Promise<ReadResponse | null> {
+  try { return await waitForFill(c.run.primary.store, request, c.deadline); }
+  catch (error) { if (error instanceof CacheFillTimeoutError) throw error; return null; }
+}
+
+async function promoteHit<T>(c: Coordination<T>, response: FillHit): Promise<{ hit:true; value:unknown } | { hit:false }> {
+  const { run, snapshot } = c;
+  try {
+    const raw: unknown = decode(JSON.parse(response.value));
+    const cached = unwrapD1SessionCacheValue(raw, [run.primary, ...run.runtimes].map((runtime) => runtime.databaseId));
+    const value = cached?.value;
+    if (cached && boundedValue(value, MAX_VALUE_SIZE, false) && sameSnapshots(snapshot, await inspect(run.runtimes))) {
+      if (cached.bookmarks) advanceD1SessionBookmarks(cached.bookmarks);
+      await regionalWrite(run.regional, run.options.regionalTtlMs, run.started, raw);
+      return { hit:true, value };
+    }
+  } catch { /* Invalid cached values are read from the source. */ }
+  return { hit:false };
+}
+
+function nextRejectedValue(value: string, rejected: string | undefined, deadline: number): string {
+  if (value === rejected || Date.now() >= deadline) throw new CacheFillTimeoutError();
+  return value;
+}
+
+const cacheableSource = <T>(run: ReadRun<T>, value: T): boolean =>
+  value !== null && value !== undefined && boundedValue(value, MAX_VALUE_SIZE, false) && (run.options.cacheable?.(value) ?? true);
+
+const sessionCacheRejected = (cachedValue: unknown): boolean =>
+  !!cachedValue && typeof cachedValue === 'object' && Reflect.get(cachedValue, 'd1SessionCache') === 0;
+
+async function storeEncodedValue<T>(c: Coordination<T>, lockToken: string, epochs: Record<string, number>, cachedValue: unknown): Promise<void> {
+  const { run, snapshot } = c;
+  const text = JSON.stringify(encode(cachedValue));
+  if (new TextEncoder().encode(text).byteLength > MAX_VALUE_SIZE || !sameSnapshots(snapshot, await inspect(run.runtimes))) return;
+  const written = await run.primary.store.write({ key: c.key, lockToken, snapshot: epochs, ttlMs: run.ttl, softTtlMs: run.ttl, value: text });
+  if (run.regional && written.ok && sameSnapshots(snapshot, await inspect(run.runtimes))) await regionalWrite(run.regional, run.options.regionalTtlMs, run.started, cachedValue);
+}
+
+async function persistSourceValue<T>(c: Coordination<T>, lockToken: string, epochs: Record<string, number>, value: T, bookmarks: Parameters<typeof wrapD1SessionCacheValue>[1]): Promise<void> {
+  if (!cacheableSource(c.run, value)) return;
+  const cachedValue = wrapD1SessionCacheValue(value, bookmarks);
+  if (sessionCacheRejected(cachedValue)) return;
+  await storeEncodedValue(c, lockToken, epochs, cachedValue);
+}
+
+async function fillAndStore<T>(c: Coordination<T>, lockToken: string, epochs: Record<string, number>): Promise<T> {
+  const { primary, source } = c.run;
+  try {
+    const tracked = await trackD1SessionSource(source);
+    const value = tracked.value;
+    try { await persistSourceValue(c, lockToken, epochs, value, tracked.bookmarks); } catch { /* The source result remains authoritative when caching fails. */ }
+    return value;
+  } finally {
+    try { await primary.store.release({ key: c.key, lockToken }); } catch { /* The lock expires if the coordinator cannot be reached. */ }
+  }
+}
+
+function settleMiss<T>(c: Coordination<T>, result: FillMiss): Promise<T> {
+  if (result.pending) return pendingFresh(c);
+  const { lockToken, epochs } = result;
+  if (!lockToken) return c.run.source();
+  return trackLocalFill(c.localIdentity, c.localKey, c.request.lockMs, () => fillAndStore(c, lockToken, epochs));
+}
+
+async function readThroughFill<T>(c: Coordination<T>): Promise<T> {
+  let result = await waitForFillOrNull(c, c.request);
+  let rejected: string | undefined;
+  while (result?.kind === 'hit') {
+    const cached = await promoteHit(c, result);
+    if (cached.hit) return cached.value as T;
+    rejected = nextRejectedValue(result.value, rejected, c.deadline);
+    result = await waitForFillOrNull(c, { ...c.request, rejectValue:result.value });
+  }
+  if (!result) return fallbackFresh(c);
+  return settleMiss(c, result);
+}
+
+function coordinatedRead<T>(run: ReadRun<T>, snapshot: Snapshot[], key: string): Promise<T> {
+  const request: ReadRequest = { key, fences:FENCES, generation:run.primary.generation, lockMs:30_000, refresh:false };
+  return readThroughFill({ run, snapshot, key, request, deadline: run.waitDeadline ?? Date.now() + request.lockMs, localIdentity: run.primary.store.coordinationIdentity ?? run.primary.store, localKey: JSON.stringify([request.generation, key]) });
+}
+
 async function cacheD1ReadInternal<T>(database: D1Database, options: D1ReadOptions<T>, load: () => Promise<T>, fallbackOwner: boolean, waitDeadline?: number, pendingOwner = false): Promise<T> {
   const primary = d1CacheRuntime(database);
   const policy = readTtlPolicy(options);
-  const { ttlPolicy, ttl } = policy;
-  if (!primary || !primary.readsEnabled || !validReadTtl(policy) || !validReadIdentity(options)) return load();
+  if (!readableRuntime(primary, policy, options)) return load();
   const source = () => runPrimaryD1SessionSource(load);
   const runtimes = dependencyRuntimes(database, options.dependencies ?? []);
   if (!runtimes) return source();
   const regionalIdentities = [primary, ...runtimes].map((runtime) => [runtime.databaseId, runtime.generation, runtime.coordinatorName, runtime.regionalIdentity]);
-  const regional = regionalIdentities.every((identity) => identity[3])
-    ? await regionalKey(options.regionalTtlMs, ['d1-read', d1SessionBookmarkFloor() ? 'session-v1' : null, options.regionalTtlMs, regionalIdentities, options.scope, options.key, ...ttlPolicy]) : null;
+  const pendingRegional = regionalReadKey(options, policy.ttlPolicy, regionalIdentities);
+  const regional = pendingRegional ? await pendingRegional : null;
   const hit = await regionalRead(regional, options.regionalTtlMs);
   const regionalHit = admitD1RegionalHit(hit, primary, runtimes);
   if (regionalHit) return regionalHit.value as T;
-  const started = Date.now();
+  const run: ReadRun<T> = { database, options, load, primary, runtimes, regionalIdentities, ttlPolicy: policy.ttlPolicy, ttl: policy.ttl, source, regional, started: Date.now(), fallbackOwner, pendingOwner, waitDeadline };
   const snapshot = await inspect(runtimes);
-  const unavailable = async (): Promise<T> => {
-    if (fallbackOwner || pendingOwner) {
-      if (waitDeadline !== undefined && Date.now() >= waitDeadline) throw new CacheFillTimeoutError();
-      return source();
-    }
-    let fallbackKey: string;
-    try { fallbackKey = `dependency:${await sha256Hex(stableStringify([primary.databaseId, primary.generation, regionalIdentities, options.scope, options.key, ...ttlPolicy]))}`; }
-    catch { return source(); }
-    const deadline = waitDeadline ?? Date.now() + 30_000;
-    const remaining = remainingFillWait(deadline);
-    return localFillOwner(primary.store.coordinationIdentity ?? primary.store, fallbackKey, remaining, () => cacheD1ReadInternal(database, options, load, true, deadline));
-  };
-  if (!snapshot) return unavailable();
-  let key: string;
-  try {
-    const identity = stableStringify(['d1-read-v1', d1SessionBookmarkFloor() ? 'session-v1' : null, primary.databaseId, primary.generation, options.scope, options.key, snapshot.map(({ runtime, epoch }) => [runtime.databaseId, runtime.generation, epoch]), ...ttlPolicy]);
-    if (new TextEncoder().encode(identity).byteLength > MAX_IDENTITY_BYTES) return load();
-    key = `d1:${await sha256Hex(identity)}`;
-  } catch { return load(); }
-  const coordinatedRead = async (): Promise<T> => {
-    const request = { key, fences:FENCES, generation:primary.generation, lockMs:30_000, refresh:false };
-    const deadline = waitDeadline ?? Date.now() + request.lockMs;
-    const localIdentity = primary.store.coordinationIdentity ?? primary.store;
-    const localKey = JSON.stringify([request.generation, key]);
-    const fallback = () => {
-      const remaining = remainingFillWait(deadline);
-      if (fallbackOwner || pendingOwner) return source();
-      return localFillOwner(localIdentity, `${localKey}:fresh`, remaining, () => cacheD1ReadInternal(database, options, load, true, deadline));
-    };
-    const pendingRead = (): Promise<T> => {
-      if (pendingOwner || fallbackOwner) return source();
-      const remaining = remainingFillWait(deadline);
-      return localFillOwner(localIdentity, `${localKey}:fresh`, remaining, () => cacheD1ReadInternal(database, options, load, false, deadline, true));
-    };
-    let result;
-    try { result = await waitForFill(primary.store, request, deadline); }
-    catch (error) { if (error instanceof CacheFillTimeoutError) throw error; return fallback(); }
-    const promoteHit = async (response: Extract<Awaited<ReturnType<typeof waitForFill>>, { kind:'hit' }>): Promise<{ hit:true; value:unknown } | { hit:false }> => {
-      try {
-        const raw: unknown = decode(JSON.parse(response.value));
-        const cached = unwrapD1SessionCacheValue(raw, [primary, ...runtimes].map((runtime) => runtime.databaseId));
-        const value = cached?.value;
-        if (cached && boundedValue(value, MAX_VALUE_SIZE, false) && sameSnapshots(snapshot, await inspect(runtimes))) {
-          if (cached.bookmarks) advanceD1SessionBookmarks(cached.bookmarks);
-          await regionalWrite(regional, options.regionalTtlMs, started, raw);
-          return { hit:true, value };
-        }
-      } catch { /* Invalid cached values are read from the source. */ }
-      return { hit:false };
-    };
-    let rejected: string | undefined;
-    const rejectHit = (response: Extract<Awaited<ReturnType<typeof waitForFill>>, { kind:'hit' }>): void => {
-      if (response.value === rejected || Date.now() >= deadline) throw new CacheFillTimeoutError();
-      rejected = response.value;
-    };
-    while (result.kind === 'hit') {
-      const cached = await promoteHit(result);
-      if (cached.hit) return cached.value as T;
-      rejectHit(result);
-      try { result = await waitForFill(primary.store, { ...request, rejectValue:result.value }, deadline); }
-      catch (error) { if (error instanceof CacheFillTimeoutError) throw error; return fallback(); }
-    }
-    if (result.pending) return pendingRead();
-    if (!result.lockToken) return source();
-    const lockToken = result.lockToken;
-    return trackLocalFill(localIdentity, localKey, request.lockMs, async () => {
-    try {
-      const tracked = await trackD1SessionSource(source);
-      const value = tracked.value;
-      try {
-        if (value !== null && value !== undefined && boundedValue(value, MAX_VALUE_SIZE, false) && (options.cacheable?.(value) ?? true)) {
-          const cachedValue = wrapD1SessionCacheValue(value, tracked.bookmarks);
-          if (cachedValue && typeof cachedValue === 'object' && Reflect.get(cachedValue, 'd1SessionCache') === 0) return value;
-          const text = JSON.stringify(encode(cachedValue));
-          if (new TextEncoder().encode(text).byteLength <= MAX_VALUE_SIZE && sameSnapshots(snapshot, await inspect(runtimes))) {
-            const written = await primary.store.write({ key, lockToken, snapshot: result.epochs, ttlMs: ttl, softTtlMs: ttl, value: text });
-            if (regional && written.ok && sameSnapshots(snapshot, await inspect(runtimes))) await regionalWrite(regional, options.regionalTtlMs, started, cachedValue);
-          }
-        }
-      } catch { /* The source result remains authoritative when caching fails. */ }
-      return value;
-    } finally {
-      try { await primary.store.release({ key, lockToken }); } catch { /* The lock expires if the coordinator cannot be reached. */ }
-    }
-    });
-  };
-  return coordinatedRead();
+  if (!snapshot) return unavailableRead(run);
+  const identity = d1ReadIdentity(primary, snapshot, options, policy.ttlPolicy);
+  if (identity === null) return load();
+  const key = await d1ReadKey(identity);
+  if (key === null) return load();
+  return coordinatedRead(run, snapshot, key);
 }

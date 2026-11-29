@@ -4,6 +4,13 @@ import { sha256Hex, stableStringify } from '../core/codec';
 type Version = readonly [identity: string, version: string];
 type Lease = { originalKey: string; key: string; versions: string; expires: number };
 
+function envelopeValue(raw: string, requestKey: string, before: string): string | null {
+  let envelope: unknown;
+  try { envelope = JSON.parse(raw); } catch { return null; }
+  if (!Array.isArray(envelope) || envelope.length !== 3 || envelope[0] !== requestKey || envelope[1] !== before || typeof envelope[2] !== 'string') return null;
+  return envelope[2];
+}
+
 export function versionedCacheStore(store: CacheStore, readVersions: () => Promise<readonly Version[]>): CacheStore {
   const leases = new Map<string, Lease>();
   const versions = async () => {
@@ -29,17 +36,15 @@ export function versionedCacheStore(store: CacheStore, readVersions: () => Promi
       const result = await store.read({ ...request, key, ...(request.rejectValue === undefined ? {} : { rejectValue:JSON.stringify([request.key, before, request.rejectValue]) }) });
       const token = result.kind === 'hit' ? result.refreshToken : result.lockToken;
       const release = async () => { if (token) await store.release({ key, lockToken: token }); };
-      if (before !== await versions()) { await release(); return miss(result.epochs); }
+      const missAfterRelease = async (): Promise<ReadResponse> => { await release(); return miss(result.epochs); };
+      const leaseFor = (): Lease => ({ originalKey: request.key, key, versions: before, expires: Date.now() + request.lockMs });
+      if (before !== await versions()) return missAfterRelease();
       if (result.kind === 'hit') {
-        let envelope: unknown;
-        try { envelope = JSON.parse(result.value); } catch { await release(); return miss(result.epochs); }
-        if (!Array.isArray(envelope) || envelope.length !== 3 || envelope[0] !== request.key || envelope[1] !== before || typeof envelope[2] !== 'string') {
-          await release(); return miss(result.epochs);
-        }
-        if (!remember(token, { originalKey: request.key, key, versions: before, expires: Date.now() + request.lockMs })) { await release(); return miss(result.epochs); }
-        return { ...result, value: envelope[2] };
+        const value = envelopeValue(result.value, request.key, before);
+        if (value === null || !remember(token, leaseFor())) return missAfterRelease();
+        return { ...result, value };
       }
-      if (!remember(token, { originalKey: request.key, key, versions: before, expires: Date.now() + request.lockMs })) { await release(); return miss(result.epochs); }
+      if (!remember(token, leaseFor())) return missAfterRelease();
       return result;
     },
     async write(request) {

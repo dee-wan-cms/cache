@@ -61,11 +61,16 @@ function lockRecord(row: CacheRecord | null): Lock | null {
   if (lock && (!validString(lock.token, 128) || !integer(lock.expires) || !integer(lock.acquired) || !integer(lock.gc) || !['fill', 'refresh'].includes(lock.kind))) throw new Error('Invalid cache lock');
   return lock;
 }
+function validEntrySnapshot(snapshot: unknown): boolean {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return false;
+  return Object.keys(snapshot).length <= MAX_REQUEST_FENCES && Object.values(snapshot).every(integer);
+}
+function validEntryShape(entry: Entry): boolean {
+  return typeof entry.value === 'string' && validEntrySnapshot(entry.snapshot) && [entry.softExpires, entry.expires, entry.bytes, entry.gc].every(integer);
+}
 function entryRecord(row: CacheRecord | null): Entry | null {
   const entry = parse<Entry>(row);
-  if (entry && (typeof entry.value !== 'string' || !entry.snapshot || typeof entry.snapshot !== 'object' || Array.isArray(entry.snapshot) ||
-      Object.keys(entry.snapshot).length > MAX_REQUEST_FENCES || Object.values(entry.snapshot).some(value => !integer(value)) ||
-      !integer(entry.softExpires) || !integer(entry.expires) || !integer(entry.bytes) || !integer(entry.gc))) throw new Error('Invalid cache entry');
+  if (entry && !validEntryShape(entry)) throw new Error('Invalid cache entry');
   return entry;
 }
 
@@ -94,22 +99,30 @@ export function createYandexCacheStore(database: CacheDatabase, options: { maxSt
   }
   const epochs = (names: readonly string[], values: Map<string, Fence>) => Object.fromEntries(unique(names).map(name => [name, values.get(name)?.epoch ?? 0]));
   const pending = (values: Map<string, Fence>, time: number) => [...values.values()].some(fence => fence.leases.some(lease => lease.expires > time));
-  async function sweep(tx: CacheTransaction, meta: Meta, time: number): Promise<void> {
+  async function sweepEntries(tx: CacheTransaction, meta: Meta, time: number): Promise<void> {
     for (const row of await tx.expired('entry', time, 50)) {
       const entry = entryRecord(row);
       if (!entry || !Number.isSafeInteger(entry.bytes) || entry.bytes < 0) throw new Error('Invalid cache entry');
       await tx.delete('entry', row.key); meta.bytes = Math.max(0, meta.bytes - entry.bytes); meta.entries--;
     }
+  }
+  async function sweepLocks(tx: CacheTransaction, meta: Meta, time: number): Promise<void> {
     for (const row of await tx.expired('lock', time, 50)) { await tx.delete('lock', row.key); meta.locks--; }
+  }
+  async function sweepFences(tx: CacheTransaction, meta: Meta, time: number): Promise<void> {
     const expiredFences = await tx.expired('fence', time, 50);
-    if (expiredFences.length) {
-      for (const row of expiredFences) {
-        const fence = fenceRecord(row);
-        if (!fence || fence.leases.some(lease => lease.expires > time)) continue;
-        await tx.delete('fence', row.key); meta.fences--;
-      }
-      meta.gc = next(meta);
+    if (!expiredFences.length) return;
+    for (const row of expiredFences) {
+      const fence = fenceRecord(row);
+      if (!fence || fence.leases.some(lease => lease.expires > time)) continue;
+      await tx.delete('fence', row.key); meta.fences--;
     }
+    meta.gc = next(meta);
+  }
+  async function sweep(tx: CacheTransaction, meta: Meta, time: number): Promise<void> {
+    await sweepEntries(tx, meta, time);
+    await sweepLocks(tx, meta, time);
+    await sweepFences(tx, meta, time);
   }
   async function observe(tx: CacheTransaction, meta: Meta, generation: string | undefined, time: number): Promise<boolean> {
     if (generation === undefined || meta.generation === generation) return false;
@@ -151,17 +164,43 @@ export function createYandexCacheStore(database: CacheDatabase, options: { maxSt
   const validSnapshot = (snapshot: unknown): snapshot is Record<string, number> => !!snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) &&
     Object.keys(snapshot).length <= MAX_REQUEST_FENCES && Object.keys(snapshot).every(name => validString(name, 512)) && Object.values(snapshot).every(value => Number.isSafeInteger(value) && value >= 0);
   const matches = (snapshot: Record<string, number>, values: Map<string, Fence>) => Object.keys(snapshot).length > 0 && Object.entries(snapshot).every(([name, epoch]) => (values.get(name)?.epoch ?? 0) === epoch);
+  const missResponse = (current: Record<string, number>, held: boolean, lockToken: string | null, lockHeldForMs: number | null): ReadResponse => ({ kind: 'miss', epochs: current, pending: held, lockToken, lockHeldForMs });
+  const heldFor = (lock: Lock | null, time: number) => lock ? Math.max(0, time - lock.acquired) : null;
+  const rejectedLiveEntry = (entry: Entry | null, request: ReadRequest, liveLock: boolean) => !!entry && request.rejectValue === entry.value && liveLock;
+  const fillLockHeld = (lock: Lock | null, liveLock: boolean) => liveLock && lock?.kind !== 'refresh';
+  async function dropEntry(tx: CacheTransaction, meta: Meta, key: string, entry: Entry): Promise<void> {
+    await tx.delete('entry', key); meta.entries--; meta.bytes = Math.max(0, meta.bytes - entry.bytes);
+  }
   async function finishReadMiss(tx: CacheTransaction, meta: Meta, request: ReadRequest, entry: Entry | null, context: ReadContext): Promise<ReadResponse> {
     const { lock, time, current, liveLock, held, changed } = context;
-    if (entry && request.rejectValue === entry.value && liveLock) {
+    if (rejectedLiveEntry(entry, request, liveLock)) {
       if (changed) await saveMeta(tx, meta);
-      return { kind: 'miss' as const, epochs: current, pending: held, lockToken: null, lockHeldForMs: lock ? Math.max(0, time - lock.acquired) : null };
+      return missResponse(current, held, null, heldFor(lock, time));
     }
-    if (entry) { await tx.delete('entry', request.key); meta.entries--; meta.bytes = Math.max(0, meta.bytes - entry.bytes); }
-    const fillHeld = liveLock && lock?.kind !== 'refresh';
+    if (entry) await dropEntry(tx, meta, request.key, entry);
+    const fillHeld = fillLockHeld(lock, liveLock);
     const lockToken = held || fillHeld ? null : await acquireReadLock(tx, meta, lock, request, time, 'fill');
     await saveMeta(tx, meta);
-    return { kind: 'miss' as const, epochs: current, pending: held, lockToken, lockHeldForMs: fillHeld && lock ? Math.max(0, time - lock.acquired) : null };
+    return missResponse(current, held, lockToken, fillHeld ? heldFor(lock, time) : null);
+  }
+  const lockValid = (lock: Lock | null, lockToken: string, time: number): lock is Lock => !!lock && lock.token === lockToken && lock.expires > time;
+  const overCapacity = (meta: Meta, bytes: number) => meta.bytes + bytes > options.maxStoredBytes || meta.entries >= MAX_ENTRIES;
+  function writeRejection(lock: Lock, meta: Meta, request: WriteRequest, values: Map<string, Fence>, time: number): 'fence' | 'invalid' | null {
+    if (lock.gc !== meta.gc || pending(values, time) || !matches(request.snapshot, values)) return 'fence';
+    if (request.ttlMs > MAX_TTL_MS || size(request.value) > MAX_VALUE_BYTES) return 'invalid';
+    return null;
+  }
+  function capacityRejection(lock: Lock, meta: Meta, bytes: number): 'fence' | 'full' | null {
+    if (lock.gc !== meta.gc) return 'fence';
+    return overCapacity(meta, bytes) ? 'full' : null;
+  }
+  async function rejectWrite(tx: CacheTransaction, meta: Meta, reason: 'fence' | 'invalid' | 'full'): Promise<WriteResult> {
+    await saveMeta(tx, meta);
+    return { ok: false, reason };
+  }
+  async function removePrior(tx: CacheTransaction, meta: Meta, key: string): Promise<void> {
+    const prior = entryRecord(await tx.get('entry', key));
+    if (prior) await dropEntry(tx, meta, key, prior);
   }
   async function finishReadHit(tx: CacheTransaction, meta: Meta, request: ReadRequest, entry: Entry, context: ReadContext): Promise<ReadResponse> {
     const { lock, time, current, liveLock, held, changed } = context;
@@ -214,16 +253,16 @@ export function createYandexCacheStore(database: CacheDatabase, options: { maxSt
       assert(validString(request.key, 1024) && validString(request.lockToken, 128) && typeof request.value === 'string' && validSnapshot(request.snapshot) && validDuration(request.ttlMs) && validDuration(request.softTtlMs));
       return database.transaction(async tx => {
         const time = now(), meta = await readMeta(tx), lock = lockRecord(await tx.get('lock', request.key));
-        if (!lock || lock.token !== request.lockToken || lock.expires <= time) return { ok: false, reason: 'lock' };
+        if (!lockValid(lock, request.lockToken, time)) return { ok: false, reason: 'lock' };
         await tx.delete('lock', request.key); meta.locks--;
         const values = await fences(tx, Object.keys(request.snapshot));
-        if (lock.gc !== meta.gc || pending(values, time) || !matches(request.snapshot, values)) { await saveMeta(tx, meta); return { ok: false, reason: 'fence' }; }
-        if (request.ttlMs > MAX_TTL_MS || size(request.value) > MAX_VALUE_BYTES) { await saveMeta(tx, meta); return { ok: false, reason: 'invalid' }; }
+        const rejection = writeRejection(lock, meta, request, values, time);
+        if (rejection) return rejectWrite(tx, meta, rejection);
         const bytes = size(request.key) + size(request.value) + size(JSON.stringify(request.snapshot));
-        const prior = entryRecord(await tx.get('entry', request.key));
-        if (prior) { await tx.delete('entry', request.key); meta.entries--; meta.bytes = Math.max(0, meta.bytes - prior.bytes); }
-        if (meta.bytes + bytes > options.maxStoredBytes || meta.entries >= MAX_ENTRIES) await sweep(tx, meta, time);
-        if (lock.gc !== meta.gc || meta.bytes + bytes > options.maxStoredBytes || meta.entries >= MAX_ENTRIES) { await saveMeta(tx, meta); return { ok: false, reason: lock.gc !== meta.gc ? 'fence' : 'full' }; }
+        await removePrior(tx, meta, request.key);
+        if (overCapacity(meta, bytes)) await sweep(tx, meta, time);
+        const full = capacityRejection(lock, meta, bytes);
+        if (full) return rejectWrite(tx, meta, full);
         const entry: Entry = { value: request.value, snapshot: request.snapshot, softExpires: time + Math.min(request.softTtlMs, request.ttlMs), expires: time + request.ttlMs, bytes, gc: meta.gc };
         await tx.put('entry', { key: request.key, value: JSON.stringify(entry), expiresAt: entry.expires }); meta.entries++; meta.bytes += bytes; await saveMeta(tx, meta); return { ok: true };
       });

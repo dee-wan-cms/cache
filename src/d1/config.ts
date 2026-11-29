@@ -16,25 +16,53 @@ type ConfigField = (name: string) => unknown;
 type DatabaseBindings = ReturnType<typeof bindingsOf>;
 type CoordinatorBinding = NonNullable<D1WorkerConfig['durable_objects']>['bindings'][number];
 
+const integerWithin = (value: number, min: number, max: number): boolean => Number.isInteger(value) && value >= min && value <= max;
+
 function responseLeaseProblem(profile: D1CacheProfile): string | null {
   const lease = profile.readResponseLease;
   const maxSeconds = lease?.maxSeconds ?? 5;
   const refreshAhead = lease?.refreshAheadSeconds ?? 0;
-  if (lease && (!Number.isInteger(maxSeconds) || maxSeconds < 1 || maxSeconds > 300 || !Number.isInteger(refreshAhead) || refreshAhead < 0 || refreshAhead > maxSeconds)) return 'Invalid response lease duration or refresh-ahead window.';
+  if (lease && !(integerWithin(maxSeconds, 1, 300) && integerWithin(refreshAhead, 0, maxSeconds))) return 'Invalid response lease duration or refresh-ahead window.';
   return null;
 }
-function databaseMapProblem(field: ConfigField, bindings: DatabaseBindings, profile: D1CacheProfile): string | null {
-  if (profile.bindingNames.some((name) => !bindings.some(({ binding }) => binding === name)) || bindings.some(({ database_id }) => !idPattern.test(database_id))) return 'Cache requires physical D1 UUIDs for every configured binding.';
-  let map: unknown;
-  try { const raw = field('DATABASE_IDS'); if (typeof raw !== 'string') throw new Error(); map = JSON.parse(raw); } catch { return `${profile.envPrefix}_DATABASE_IDS must contain the current D1 binding map.`; }
+
+function bindingsProblem(bindings: DatabaseBindings, profile: D1CacheProfile): boolean {
+  return profile.bindingNames.some((name) => !bindings.some(({ binding }) => binding === name)) || bindings.some(({ database_id }) => !idPattern.test(database_id));
+}
+
+function parseDatabaseMap(field: ConfigField): { ok: true; map: unknown } | { ok: false } {
+  try {
+    const raw = field('DATABASE_IDS');
+    if (typeof raw !== 'string') throw new Error();
+    return { ok: true, map: JSON.parse(raw) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function mapDiffers(map: unknown, bindings: DatabaseBindings): boolean {
+  if (!map || typeof map !== 'object' || Array.isArray(map) || Object.keys(map).length !== bindings.length) return true;
   const expected = Object.fromEntries(bindings.map(({ binding, database_id }) => [binding, database_id]));
-  if (!map || typeof map !== 'object' || Array.isArray(map) || Object.keys(map).length !== bindings.length || Object.entries(expected).some(([key, value]) => Reflect.get(map, key) !== value)) return `${profile.envPrefix}_DATABASE_IDS differs from d1_databases; run setup or update the map.`;
+  return Object.entries(expected).some(([key, value]) => Reflect.get(map, key) !== value);
+}
+
+function databaseMapProblem(field: ConfigField, bindings: DatabaseBindings, profile: D1CacheProfile): string | null {
+  if (bindingsProblem(bindings, profile)) return 'Cache requires physical D1 UUIDs for every configured binding.';
+  const parsed = parseDatabaseMap(field);
+  if (!parsed.ok) return `${profile.envPrefix}_DATABASE_IDS must contain the current D1 binding map.`;
+  if (mapDiffers(parsed.map, bindings)) return `${profile.envPrefix}_DATABASE_IDS differs from d1_databases; run setup or update the map.`;
   return null;
 }
+
+function coordinatorBindingInvalid(coordinators: CoordinatorBinding[], profile: D1CacheProfile, coordinatorScript?: string): boolean {
+  const coordinator = coordinators[0];
+  if (coordinators.length !== 1 || !coordinator || coordinator.environment !== undefined || coordinator.class_name !== profile.coordinatorClass) return true;
+  return coordinatorScript ? coordinator.script_name !== coordinatorScript : coordinator.script_name !== undefined;
+}
+
 function coordinatorProblem(config: D1WorkerConfig, profile: D1CacheProfile, coordinatorScript?: string): string | null {
   const coordinators = config.durable_objects?.bindings?.filter(({ name }) => name === `${profile.envPrefix}_COORDINATOR`) ?? [];
-  const coordinator = coordinators[0];
-  if (coordinators.length !== 1 || !coordinator || coordinator.environment !== undefined || coordinator.class_name !== profile.coordinatorClass || (coordinatorScript ? coordinator.script_name !== coordinatorScript : coordinator.script_name !== undefined)) return 'Cache coordinator binding is missing or points to the wrong Worker.';
+  if (coordinatorBindingInvalid(coordinators, profile, coordinatorScript)) return 'Cache coordinator binding is missing or points to the wrong Worker.';
   if (!coordinatorScript && !config.migrations?.some(({ new_sqlite_classes }) => new_sqlite_classes?.includes(profile.coordinatorClass))) return 'Cache requires a SQLite Durable Object migration.';
   return null;
 }

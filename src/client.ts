@@ -147,6 +147,20 @@ function browserInvalidationChannel(): MutationInvalidationChannel | undefined {
   try { const channel: unknown = Reflect.construct(constructor, [mutationChannelName]); return invalidationChannel(channel) ? channel : undefined; } catch { return undefined; }
 }
 
+const hasInvalidationShape = (data: unknown): data is object =>
+  !!data && typeof data === 'object' && Object.keys(data).sort().join(',') === 'method,pathname,scope';
+
+const isValidString = (value: unknown, check: (value: string) => boolean): value is string => typeof value === 'string' && check(value);
+
+function parseInvalidationEvent(data: unknown, excludedPaths: Parameters<typeof needsFreshness>[2]): MutationInvalidationEvent | undefined {
+  if (!hasInvalidationShape(data)) return undefined;
+  const scope: unknown = Reflect.get(data, 'scope');
+  const method: unknown = Reflect.get(data, 'method');
+  const pathname: unknown = Reflect.get(data, 'pathname');
+  if (!isValidString(scope, validScope) || !isValidString(method, validMethod) || !isValidString(pathname, validPathname)) return undefined;
+  return needsFreshness(method, pathname, excludedPaths) ? { scope, method, pathname } : undefined;
+}
+
 export function createMutationInvalidation(policy: Pick<NonNullable<D1CacheProfile['readResponseLease']>, 'freshnessCookieExcludedPaths'>, options: { channel?: MutationInvalidationChannel | null } = {}) {
   const supplied = options.channel === undefined ? browserInvalidationChannel() : options.channel;
   const channel = invalidationChannel(supplied) ? supplied : undefined;
@@ -159,12 +173,9 @@ export function createMutationInvalidation(policy: Pick<NonNullable<D1CacheProfi
   };
   const receive = ({ data }: { data: unknown }) => {
     try {
-      if (disposed || !data || typeof data !== 'object' || Object.keys(data).sort().join(',') !== 'method,pathname,scope') return;
-      const scope: unknown = Reflect.get(data, 'scope');
-      const method: unknown = Reflect.get(data, 'method');
-      const pathname: unknown = Reflect.get(data, 'pathname');
-      if (typeof scope !== 'string' || !validScope(scope) || typeof method !== 'string' || !validMethod(method) || typeof pathname !== 'string' || !validPathname(pathname) || !needsFreshness(method, pathname, policy.freshnessCookieExcludedPaths)) return;
-      notify({ scope, method, pathname });
+      if (disposed) return;
+      const event = parseInvalidationEvent(data, policy.freshnessCookieExcludedPaths);
+      if (event) notify(event);
     } catch { /* Ignore malformed messages. */ }
   };
   channel?.addEventListener('message', receive);
@@ -220,6 +231,34 @@ function advancesD1Bookmarks(request: Request, response: Response, headers: Head
          (!['GET', 'HEAD', 'OPTIONS'].includes(method) && response.ok)));
 }
 
+function mergeBookmarksOrThrow(target: Record<string, string>, incoming: ReturnType<typeof parseD1Bookmarks>): void {
+  if (!mergeD1Bookmarks(target, incoming)) throw new RangeError('D1 bookmark capacity exceeded');
+}
+
+function setBookmarkHeader(headers: Headers, bookmarks: Record<string, string>): void {
+  const encoded = serializeD1Bookmarks(bookmarks);
+  if (encoded && encoded !== '{}') headers.set(D1_BOOKMARK_HEADER, encoded);
+  else headers.delete(D1_BOOKMARK_HEADER);
+}
+
+function createBookmarkSync(bookmarks: Record<string, string>, options: Pick<D1BookmarkFetchOptions, 'storage'>, key: string) {
+  return {
+    mergeStored(): void {
+      try {
+        const saved = parseD1Bookmarks(options.storage?.getItem(key) ?? null);
+        const combined = { ...bookmarks };
+        if (mergeD1Bookmarks(combined, saved)) Object.assign(bookmarks, combined);
+      } catch { /* Storage is optional. */ }
+    },
+    persist(): void {
+      try {
+        const value = serializeD1Bookmarks(bookmarks);
+        if (value && value !== '{}') options.storage?.setItem(key, value);
+      } catch { /* Storage is optional. */ }
+    },
+  };
+}
+
 export function createD1BookmarkFetch(fetcher: typeof fetch = fetch, options: D1BookmarkFetchOptions = {}): typeof fetch {
   const origins = new Map<string, Record<string, string>>();
   return async (input, init) => {
@@ -227,36 +266,21 @@ export function createD1BookmarkFetch(fetcher: typeof fetch = fetch, options: D1
     const origin = new URL(request.url).origin;
     const bookmarks = origins.get(origin) ?? {};
     if (!origins.has(origin)) origins.set(origin, bookmarks);
-    const key = `dee-wan:d1-bookmarks:${origin}`;
-    const mergeStored = () => {
-      try {
-        const saved = parseD1Bookmarks(options.storage?.getItem(key) ?? null);
-        const combined = { ...bookmarks };
-        if (mergeD1Bookmarks(combined, saved)) Object.assign(bookmarks, combined);
-      } catch { /* Storage is optional. */ }
-    };
+    const { mergeStored, persist } = createBookmarkSync(bookmarks, options, `dee-wan:d1-bookmarks:${origin}`);
     mergeStored();
     const headers = new Headers(request.headers);
     const supplied = parseD1Bookmarks(headers.get(D1_BOOKMARK_HEADER));
     const outgoing = { ...bookmarks };
-    if (!mergeD1Bookmarks(outgoing, supplied)) throw new RangeError('D1 bookmark capacity exceeded');
-    const persist = () => {
-      try {
-        const value = serializeD1Bookmarks(bookmarks);
-        if (value && value !== '{}') options.storage?.setItem(key, value);
-      } catch { /* Storage is optional. */ }
-    };
+    mergeBookmarksOrThrow(outgoing, supplied);
     if (options.advanceOn === 'mutations-and-fresh-reads') {
-      if (!mergeD1Bookmarks(bookmarks, supplied)) throw new RangeError('D1 bookmark capacity exceeded');
+      mergeBookmarksOrThrow(bookmarks, supplied);
       persist();
     }
-    const encoded = serializeD1Bookmarks(outgoing);
-    if (encoded && encoded !== '{}') headers.set(D1_BOOKMARK_HEADER, encoded);
-    else headers.delete(D1_BOOKMARK_HEADER);
+    setBookmarkHeader(headers, outgoing);
     const response = await fetcher(new Request(request, { headers }));
     mergeStored();
     const advance = advancesD1Bookmarks(request, response, headers, options);
-    if (advance && !mergeD1Bookmarks(bookmarks, parseD1Bookmarks(response.headers.get(D1_BOOKMARK_HEADER)))) throw new RangeError('D1 bookmark capacity exceeded');
+    if (advance) mergeBookmarksOrThrow(bookmarks, parseD1Bookmarks(response.headers.get(D1_BOOKMARK_HEADER)));
     persist();
     return response;
   };

@@ -55,6 +55,82 @@ const REPAIR_BATCH = 4;
 const REPAIR_BACKOFF_MS = 1000;
 const fencesFor = (fences: readonly string[]) => [...new Set(fences)].sort();
 
+type Payload = {
+  value: string;
+  epochs: Record<string, number>;
+  sourceStarted: number;
+};
+
+const validEpochs = (epochs: Record<string, number>): boolean =>
+  Object.values(epochs).every((epoch) => Number.isSafeInteger(epoch) && epoch >= 0);
+
+const validLockMs = (lockMs: number): boolean => Number.isFinite(lockMs) && lockMs > 0;
+
+const usableFreshUntil = (freshUntil: unknown, started: number): freshUntil is number =>
+  typeof freshUntil === "number" &&
+  Number.isSafeInteger(freshUntil) &&
+  freshUntil > started;
+
+const isEpochRecord = (value: unknown): value is object =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+
+function validSourceStarted(value: unknown, now: () => number): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= now()
+  );
+}
+
+function payloadFields(
+  value: unknown,
+  now: () => number,
+): { value: string; sourceStarted: number; epochs: object } | null {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !("value" in value) ||
+    typeof value.value !== "string" ||
+    !("sourceStarted" in value) ||
+    !validSourceStarted(value.sourceStarted, now) ||
+    !("epochs" in value) ||
+    !isEpochRecord(value.epochs)
+  )
+    return null;
+  return {
+    value: value.value,
+    sourceStarted: value.sourceStarted,
+    epochs: value.epochs,
+  };
+}
+
+function copyEpochs(source: object): Record<string, number> | null {
+  const epochs: Record<string, number> = {};
+  for (const [name, epoch] of Object.entries(source)) {
+    if (
+      !Number.isSafeInteger(epoch) ||
+      typeof epoch !== "number" ||
+      epoch < 0
+    )
+      return null;
+    Object.defineProperty(epochs, name, {
+      value: epoch,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return epochs;
+}
+
+function parsePayload(value: unknown, now: () => number): Payload | null {
+  const fields = payloadFields(value, now);
+  if (!fields) return null;
+  const epochs = copyEpochs(fields.epochs);
+  if (!epochs) return null;
+  return { value: fields.value, epochs, sourceStarted: fields.sourceStarted };
+}
+
 function stateFor(identity: string): State | undefined {
   const existing = states.get(identity);
   if (existing) return existing;
@@ -177,6 +253,20 @@ export function createRegionalStore(
   const sameFences = (left: readonly string[], right: readonly string[]) =>
     left.length === right.length &&
     left.every((value, i) => value === right[i]);
+  const rememberable = (
+    token: string | null,
+    request: ReadRequest,
+    epochs: Record<string, number>,
+    revision: number,
+  ): token is string =>
+    enabled &&
+    !!token &&
+    request.generation === generation &&
+    validLockMs(request.lockMs) &&
+    sameFences(fencesFor(request.fences), fencesFor(Object.keys(epochs))) &&
+    validEpochs(epochs) &&
+    !blocked() &&
+    revision === state.revision;
   const remember = (
     token: string | null,
     request: ReadRequest,
@@ -184,20 +274,7 @@ export function createRegionalStore(
     revision: number,
     started: number,
   ) => {
-    if (
-      !enabled ||
-      !token ||
-      request.generation !== generation ||
-      !Number.isFinite(request.lockMs) ||
-      request.lockMs <= 0 ||
-      !sameFences(fencesFor(request.fences), fencesFor(Object.keys(epochs))) ||
-      Object.values(epochs).some(
-        (epoch) => !Number.isSafeInteger(epoch) || epoch < 0,
-      ) ||
-      blocked() ||
-      revision !== state.revision
-    )
-      return;
+    if (!rememberable(token, request, epochs, revision)) return;
     clean();
     if (state.fills.size >= MAX_FILLS && !state.fills.has(token)) return;
     state.fills.set(token, {
@@ -210,45 +287,7 @@ export function createRegionalStore(
       expires: now() + request.lockMs,
     });
   };
-  const payload = (
-    value: unknown,
-  ): {
-    value: string;
-    epochs: Record<string, number>;
-    sourceStarted: number;
-  } | null => {
-    if (
-      !value ||
-      typeof value !== "object" ||
-      !("value" in value) ||
-      typeof value.value !== "string" ||
-      !("sourceStarted" in value) ||
-      typeof value.sourceStarted !== "number" ||
-      !Number.isSafeInteger(value.sourceStarted) ||
-      value.sourceStarted < 0 ||
-      value.sourceStarted > now() ||
-      !("epochs" in value) ||
-      !value.epochs ||
-      typeof value.epochs !== "object" ||
-      Array.isArray(value.epochs)
-    )
-      return null;
-    const epochs: Record<string, number> = {};
-    for (const [name, epoch] of Object.entries(value.epochs)) {
-      if (
-        !Number.isSafeInteger(epoch) ||
-        typeof epoch !== "number" ||
-        epoch < 0
-      )
-        return null;
-      Object.defineProperty(epochs, name, {
-        value: epoch,
-        enumerable: true,
-        configurable: true,
-      });
-    }
-    return { value: value.value, epochs, sourceStarted: value.sourceStarted };
-  };
+  const payload = (value: unknown): Payload | null => parsePayload(value, now);
   const promote = async (
     revision: number,
     key: string,
@@ -275,6 +314,43 @@ export function createRegionalStore(
       { ...value, sourceStarted: started },
     );
   };
+  const renewable = (
+    hit: Extract<ReadResponse, { kind: "hit" }>,
+    fences: readonly string[],
+    started: number,
+  ): hit is Extract<ReadResponse, { kind: "hit" }> & { freshUntil: number } =>
+    usableFreshUntil(hit.freshUntil, started) &&
+    sameFences(fencesFor(fences), fencesFor(Object.keys(hit.epochs))) &&
+    validEpochs(hit.epochs);
+  const renew = async (
+    copy: ReadRequest,
+    revision: number,
+    isCancelled: () => boolean,
+  ) => {
+    if (isCancelled() || blocked() || revision !== state.revision) return;
+    const started = now();
+    const result = await renewalStore.read(copy);
+    const token =
+      result.kind === "miss" ? result.lockToken : result.refreshToken;
+    if (token) {
+      try {
+        await renewalStore.release({ key: copy.key, lockToken: token });
+      } catch {
+        /* The coordinator lock expires. */
+      }
+      return;
+    }
+    if (result.kind !== "hit" || !renewable(result, copy.fences, started))
+      return;
+    await promote(
+      revision,
+      copy.key,
+      copy.fences,
+      started,
+      result.freshUntil - started,
+      { value: result.value, epochs: result.epochs },
+    );
+  };
   const refreshAhead = (
     regionalKey: string,
     request: ReadRequest,
@@ -292,43 +368,7 @@ export function createRegionalStore(
     state.refreshes.add(regionalKey);
     let cancelled = false;
     const task = Promise.resolve()
-      .then(async () => {
-        if (cancelled || blocked() || revision !== state.revision) return;
-        const started = now();
-        const result = await renewalStore.read(copy);
-        const token =
-          result.kind === "miss" ? result.lockToken : result.refreshToken;
-        if (token) {
-          try {
-            await renewalStore.release({ key: copy.key, lockToken: token });
-          } catch {
-            /* The coordinator lock expires. */
-          }
-          return;
-        }
-        if (
-          result.kind !== "hit" ||
-          typeof result.freshUntil !== "number" ||
-          !Number.isSafeInteger(result.freshUntil) ||
-          result.freshUntil <= started ||
-          !sameFences(
-            fencesFor(copy.fences),
-            fencesFor(Object.keys(result.epochs)),
-          ) ||
-          Object.values(result.epochs).some(
-            (epoch) => !Number.isSafeInteger(epoch) || epoch < 0,
-          )
-        )
-          return;
-        await promote(
-          revision,
-          copy.key,
-          copy.fences,
-          started,
-          result.freshUntil - started,
-          { value: result.value, epochs: result.epochs },
-        );
-      })
+      .then(() => renew(copy, revision, () => cancelled))
       .catch(() => undefined)
       .finally(() => {
         state.refreshes.delete(regionalKey);
@@ -397,6 +437,35 @@ export function createRegionalStore(
         fencesFor(request.fences),
         fencesFor(Object.keys(cached.epochs)),
       );
+  };
+  const refreshIfAging = (
+    key: string | null,
+    expires: number,
+    request: ReadRequest,
+    revision: number,
+  ) => {
+    if (key && expires - now() <= ttlMs / 2)
+      refreshAhead(key, request, revision);
+  };
+  const regionalReadable = (request: ReadRequest) =>
+    enabled && request.generation === generation && !blocked();
+  const readRegional = async (
+    request: ReadRequest,
+    revision: number,
+  ): Promise<ReadResponse | null> => {
+    const key = await keyFor(request.key, request.fences);
+    const hit = await regional.regionalRead(key, ttlMs);
+    const cached = hit && payload(hit.value);
+    if (!hit || !cached || !regionalHitCurrent(hit, cached, request, revision))
+      return null;
+    refreshIfAging(key, hit.expires, request, revision);
+    return {
+      kind: "hit",
+      value: cached.value,
+      epochs: cached.epochs,
+      refreshToken: null,
+      freshUntil: hit.expires,
+    };
   };
   const repairFailedEnds = async (failed: [string, EndWriteRequest][]): Promise<boolean> => {
     let failedAttempt = false;
@@ -550,26 +619,10 @@ export function createRegionalStore(
       if (blocked()) repair();
       const started = now();
       const revision = state.revision;
-      if (enabled && request.generation === generation && !blocked()) {
-        const key = await keyFor(request.key, request.fences);
-        const hit = await regional.regionalRead(key, ttlMs);
-        const cached = hit && payload(hit.value);
-        if (
-          hit &&
-          cached &&
-          regionalHitCurrent(hit, cached, request, revision)
-        ) {
-          if (key && hit.expires - now() <= ttlMs / 2)
-            refreshAhead(key, request, revision);
-          return {
-            kind: "hit",
-            value: cached.value,
-            epochs: cached.epochs,
-            refreshToken: null,
-            freshUntil: hit.expires,
-          };
-        }
-      }
+      const regionalHit = regionalReadable(request)
+        ? await readRegional(request, revision)
+        : null;
+      if (regionalHit) return regionalHit;
       return readFromStore(request, revision, started);
     },
     async release(request) {

@@ -67,30 +67,50 @@ function internalParams(params: OperationParams): { dataPath: unknown[]; inBatch
   };
 }
 
+const inRange = (value: number | undefined, max: number): boolean =>
+  value === undefined || (Number.isFinite(value) && value > 0 && value <= max);
+
+const validGeneration = (value: string): boolean => value.length > 0 && value.length <= MAX_GENERATION_LENGTH;
+
+function rangeProblems(options: CacheExtensionOptions): Array<false | string> {
+  return [
+    !inRange(options.fillWaitMs, MAX_LOCK_MS) && `fillWaitMs must be in (0, ${MAX_LOCK_MS}]`,
+    !inRange(options.lockMs, MAX_LOCK_MS) && `lockMs must be in (0, ${MAX_LOCK_MS}]`,
+    !inRange(options.leaseMs, MAX_LEASE_MS) && `leaseMs must be in (0, ${MAX_LEASE_MS}]`,
+    !inRange(options.maxValueBytes, MAX_VALUE_BYTES) && `maxValueBytes must be in (0, ${MAX_VALUE_BYTES}]`,
+  ];
+}
+
+function contentProblems(options: CacheExtensionOptions): Array<boolean | string | undefined> {
+  return [
+    options.fillPollDelaysMs?.some((delay) => !(Number.isFinite(delay) && delay >= 0)) && "fillPollDelaysMs must be non-negative",
+    options.excludeModels?.some((model) => !options.config.modelNames.includes(model)) && "excludeModels names an unknown model",
+    options.config.hasDecimalFields &&
+      !options.decimal &&
+      "decimal is required because the schema has Decimal fields (pass Prisma.Decimal)",
+  ];
+}
+
+function generationProblems(options: CacheExtensionOptions): Array<false | string> {
+  return [
+    options.generation !== undefined &&
+      !validGeneration(options.generation) &&
+      `generation must be 1..${MAX_GENERATION_LENGTH} characters`,
+    options.coordinationGeneration !== undefined &&
+      !validGeneration(options.coordinationGeneration) &&
+      `coordinationGeneration must be 1..${MAX_GENERATION_LENGTH} characters`,
+  ];
+}
+
 function validateOptions(options: CacheExtensionOptions): void {
   if (options.config.configFormat !== CONFIG_FORMAT) {
     throw new TypeError(
       `cache extension: generated config format ${String(options.config.configFormat)} does not match ${CONFIG_FORMAT}; run prisma generate`,
     );
   }
-  const inRange = (value: number | undefined, max: number) => value === undefined || (Number.isFinite(value) && value > 0 && value <= max);
-  const problems = [
-    !inRange(options.fillWaitMs, MAX_LOCK_MS) && `fillWaitMs must be in (0, ${MAX_LOCK_MS}]`,
-    !inRange(options.lockMs, MAX_LOCK_MS) && `lockMs must be in (0, ${MAX_LOCK_MS}]`,
-    !inRange(options.leaseMs, MAX_LEASE_MS) && `leaseMs must be in (0, ${MAX_LEASE_MS}]`,
-    !inRange(options.maxValueBytes, MAX_VALUE_BYTES) && `maxValueBytes must be in (0, ${MAX_VALUE_BYTES}]`,
-    options.fillPollDelaysMs?.some((delay) => !(Number.isFinite(delay) && delay >= 0)) && "fillPollDelaysMs must be non-negative",
-    options.excludeModels?.some((model) => !options.config.modelNames.includes(model)) && "excludeModels names an unknown model",
-    options.config.hasDecimalFields &&
-      !options.decimal &&
-      "decimal is required because the schema has Decimal fields (pass Prisma.Decimal)",
-    options.generation !== undefined &&
-      !(options.generation.length > 0 && options.generation.length <= MAX_GENERATION_LENGTH) &&
-      `generation must be 1..${MAX_GENERATION_LENGTH} characters`,
-    options.coordinationGeneration !== undefined &&
-      !(options.coordinationGeneration.length > 0 && options.coordinationGeneration.length <= MAX_GENERATION_LENGTH) &&
-      `coordinationGeneration must be 1..${MAX_GENERATION_LENGTH} characters`,
-  ].filter((problem): problem is string => typeof problem === "string");
+  const problems = [...rangeProblems(options), ...contentProblems(options), ...generationProblems(options)].filter(
+    (problem): problem is string => typeof problem === "string",
+  );
   if (problems.length > 0) throw new TypeError(`cache extension: ${problems.join("; ")}`);
   validateShapes(options.shape);
 }
@@ -113,16 +133,19 @@ export function createCacheExtension(options: CacheExtensionOptions) {
   const isCacheable = (model: string): boolean =>
     enabled && config.cacheableByModel[model] === true && !excluded.has(model);
 
+  function rootPrimaryKey(model: string, operation: string, args: unknown) {
+    if (!operation.startsWith("findUnique")) return null;
+    return pkFromWhere(
+      isPlainRecord(args) ? args.where : undefined,
+      config.primaryKeyFieldsByModel[model] ?? ["id"],
+      config.primaryKeyNameByModel[model],
+    );
+  }
+
   function readContext(model: string, operation: string, args: unknown, query: Query, key: string): ReadContext | null {
     const targets = readTargets(config.relationGraph, model, args);
     if (!targets || [...targets.models].some((target) => !isCacheable(target))) return null;
-    const rootPk = operation.startsWith("findUnique")
-      ? pkFromWhere(
-          isPlainRecord(args) ? args.where : undefined,
-          config.primaryKeyFieldsByModel[model] ?? ["id"],
-          config.primaryKeyNameByModel[model],
-        )
-      : null;
+    const rootPk = rootPrimaryKey(model, operation, args);
     const base = [GLOBAL_FENCE, modelFence(model)];
     const entity = rootPk === null ? null : entityFence(model, rootPk);
     const fences = [...base, ...[...targets.models].map(writeFence), ...(entity ? [entity] : [])];
@@ -144,34 +167,46 @@ export function createCacheExtension(options: CacheExtensionOptions) {
     return null;
   }
 
-  async function fill(ctx: ReadContext, lockToken: string, epochs: Record<string, number>): Promise<unknown> {
-    let value: unknown;
-    let cached: unknown;
+  async function loadFillValue(ctx: ReadContext, lockToken: string): Promise<{ cacheable: boolean; cached: unknown; value: unknown }> {
     try {
       const loaded = options.sessionCache ? await options.sessionCache.fill(() => ctx.query(ctx.args)) : { value:await ctx.query(ctx.args), cached:undefined };
-      value = loaded.value;
-      cached = options.sessionCache ? loaded.cached : value;
+      const value = loaded.value;
+      const cached = options.sessionCache ? loaded.cached : value;
       await hooks?.afterFillQuery?.();
-      if ("cacheable" in loaded && loaded.cacheable === false) { await release(ctx.key, lockToken); return value; }
+      if ("cacheable" in loaded && loaded.cacheable === false) {
+        await release(ctx.key, lockToken);
+        return { cacheable: false, cached, value };
+      }
+      return { cacheable: true, cached, value };
     } catch (error) {
       await release(ctx.key, lockToken);
       throw error;
     }
+  }
+
+  function fillTtl(ctx: ReadContext, value: unknown): { softTtlMs: number; ttlMs: number } {
+    const shape = resolveShape(options.shape, ctx.model);
+    const baseTtl = ctx.operation !== "count" && isNegative(value) ? shape.negativeTtlSeconds : shape.freshTtlSeconds;
+    const ttlMs = Math.round(baseTtl * 1000 * (1 + Math.random() * TTL_JITTER_RATIO));
+    return { softTtlMs: Math.round(ttlMs * shape.softTtlRatio), ttlMs };
+  }
+
+  async function fill(ctx: ReadContext, lockToken: string, epochs: Record<string, number>): Promise<unknown> {
+    const { cacheable, cached, value } = await loadFillValue(ctx, lockToken);
+    if (!cacheable) return value;
     const serialized = serialize(cached);
     if (serialized === null) {
       await release(ctx.key, lockToken);
       return value;
     }
-    const shape = resolveShape(options.shape, ctx.model);
-    const baseTtl = ctx.operation !== "count" && isNegative(value) ? shape.negativeTtlSeconds : shape.freshTtlSeconds;
-    const ttlMs = Math.round(baseTtl * 1000 * (1 + Math.random() * TTL_JITTER_RATIO));
+    const { softTtlMs, ttlMs } = fillTtl(ctx, value);
     const snapshotFences = ctx.entityFences && isPlainRecord(value) ? ctx.entityFences : ctx.fences;
     try {
       const result = await store.write({
         key: ctx.key,
         lockToken,
         snapshot: pickEpochs(epochs, snapshotFences),
-        softTtlMs: Math.round(ttlMs * shape.softTtlRatio),
+        softTtlMs,
         ttlMs,
         value: serialized,
       });

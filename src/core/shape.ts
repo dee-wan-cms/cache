@@ -4,16 +4,26 @@ import { MAX_SHAPE_TTL_SECONDS } from "./limits";
 
 const DEFAULT_SHAPE: ResolvedShape = { freshTtlSeconds: 3600, negativeTtlSeconds: 600, softTtlRatio: 0.8 };
 
+const TTL_FIELDS = ["freshTtlSeconds", "negativeTtlSeconds"] as const;
+
+function validTtl(value: number): boolean {
+  return Number.isFinite(value) && value > 0 && value <= MAX_SHAPE_TTL_SECONDS;
+}
+
+function validRatio(value: number): boolean {
+  return Number.isFinite(value) && value > 0 && value <= 1;
+}
+
 function validate(label: string, shape: CacheShape | undefined): void {
   if (!shape) return;
-  for (const field of ["freshTtlSeconds", "negativeTtlSeconds"] as const) {
+  for (const field of TTL_FIELDS) {
     const value = shape[field];
-    if (value !== undefined && !(Number.isFinite(value) && value > 0 && value <= MAX_SHAPE_TTL_SECONDS)) {
+    if (value !== undefined && !validTtl(value)) {
       throw new TypeError(`cache shape ${label}: ${field} must be in (0, ${MAX_SHAPE_TTL_SECONDS}]`);
     }
   }
   const ratio = shape.softTtlRatio;
-  if (ratio !== undefined && !(Number.isFinite(ratio) && ratio > 0 && ratio <= 1)) {
+  if (ratio !== undefined && !validRatio(ratio)) {
     throw new TypeError(`cache shape ${label}: softTtlRatio must be in (0, 1]`);
   }
 }

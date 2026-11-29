@@ -2,6 +2,11 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { Miniflare } from 'miniflare';
 import { bootstrapPublicNamespace, readPublicNamespaceIdentity, attachPublicGeneration, cancelPublicMutation, createDurablePublicStore, createPublicReadViews, createPublicSiteFence, finishPublicMutation, publicHostReady, publicHostRetired, recoverPublicMutation, reservePublicMutation, type DurableAuthority } from '../../src/cloudflare/durable-public';
 
+function present<T>(value: T | null | undefined, message: string): T {
+  if (value === null || value === undefined) throw new Error(message);
+  return value;
+}
+
 let worker: Miniflare | undefined;
 afterEach(async () => { await worker?.dispose(); worker = undefined; });
 
@@ -253,33 +258,26 @@ it('freezes GC deletion before takeover and retains pinned and newer objects', a
   const bucket = await worker.getR2Bucket('PUBLIC');
   expect(await bootstrapPublicNamespace(bucket as never, 'installation-a/', 'initial')).toBe(true);
   const fences = createPublicSiteFence(bucket as never, 'installation-a/');
-  const writer = await fences.acquire('site-a', 'op-a', 'writer', 'writer');
-  if (!writer) throw new Error('Missing writer');
-  const hosts = await fences.registerHosts(writer, ['example.test']);
-  if (!hosts) throw new Error('Missing host');
+  const writer = present(await fences.acquire('site-a', 'op-a', 'writer', 'writer'), 'Missing writer');
+  const hosts = present(await fences.registerHosts(writer, ['example.test']), 'Missing host');
   const store = createDurablePublicStore(bucket as never, 'installation-a/');
   const authority: DurableAuthority = { format: 1, host: 'example.test', site: 'site-a', revision: 'r1', generationFence: 1, capture: {'00000000-0000-4000-8000-000000000001': { operation: 'fixture', sequence: 1 }}, tenantSource: 't', policy: 'p', contract: 'v', state: 'active', operation: 'initial', markerSource: 'source-a', fence: 1, markerFence: 1, previousPublication: null, intent: null, previousState: null, origins: [], responses: [], candidate: null, rollback: [] };
   await store.compareAndSetAuthority(authority, null);
-  const actual = await store.readAuthority(authority.host);
-  if (!actual) throw new Error('Missing authority');
+  const actual = present(await store.readAuthority(authority.host), 'Missing authority');
   const digest = 'a'.repeat(64);
   const pinnedKey = `site-a/op-a/${writer.value.fence}/${digest}`;
   const orphanKey = `site-a/op-old/${writer.value.fence}/${'b'.repeat(64)}`;
   await bucket.put(`installation-a/responses/${pinnedKey}`, '{}');
   await bucket.put(`installation-a/responses/${orphanKey}`, '{}');
-  const pinned = await fences.registerGeneration(hosts, { revision: 'r1', generationFence: 1, capture: {'00000000-0000-4000-8000-000000000001': { operation: 'fixture', sequence: 1 }}, tenantSource: 't', policy: 'p', contract: 'v', state: 'active', origins: [], responses: [{ target: '/v1/posts', digest, objectKey: pinnedKey }] }, actual);
-  if (!pinned || !await fences.release(pinned)) throw new Error('Cannot release writer');
-  const gc = await fences.acquire('site-a', 'gc', 'gc-a', 'gc');
-  if (!gc) throw new Error('Missing GC');
-  const planned = await fences.planGcPage(gc);
-  if (!planned) throw new Error('Missing GC plan');
+  const pinned = present(await fences.registerGeneration(hosts, { revision: 'r1', generationFence: 1, capture: {'00000000-0000-4000-8000-000000000001': { operation: 'fixture', sequence: 1 }}, tenantSource: 't', policy: 'p', contract: 'v', state: 'active', origins: [], responses: [{ target: '/v1/posts', digest, objectKey: pinnedKey }] }, actual), 'Cannot release writer');
+  if (!await fences.release(pinned)) throw new Error('Cannot release writer');
+  const gc = present(await fences.acquire('site-a', 'gc', 'gc-a', 'gc'), 'Missing GC');
+  const planned = present(await fences.planGcPage(gc), 'Missing GC plan');
   expect(planned.value.gcPlan).toEqual([orphanKey]);
-  const takeover = await fences.takeover(planned, 'gc-b');
-  if (!takeover) throw new Error('Missing takeover');
-  const applied = await fences.applyGcPage(takeover);
-  if (!applied || !await fences.release(applied)) throw new Error('Cannot finish GC');
-  const next = await fences.acquire('site-a', 'op-new', 'writer-new', 'writer');
-  if (!next) throw new Error('Missing new writer');
+  const takeover = present(await fences.takeover(planned, 'gc-b'), 'Missing takeover');
+  const applied = present(await fences.applyGcPage(takeover), 'Cannot finish GC');
+  if (!await fences.release(applied)) throw new Error('Cannot finish GC');
+  const next = present(await fences.acquire('site-a', 'op-new', 'writer-new', 'writer'), 'Missing new writer');
   const newKey = `site-a/op-new/${next.value.fence}/${'c'.repeat(64)}`;
   await bucket.put(`installation-a/responses/${newKey}`, '{}');
   expect(await fences.applyGcPage(planned)).toBeNull();

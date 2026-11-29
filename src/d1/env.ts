@@ -45,18 +45,27 @@ function requiredCacheInputs(value: (suffix: string) => unknown, profile: D1Cach
   if (generation.length > 256) throw new Error(`Invalid ${profile.envPrefix}_GENERATION`);
   return { namespace, rawIds, generation };
 }
+function enabledFlag(enabled: unknown, profile: D1CacheProfile): boolean {
+  if (enabled === undefined || enabled === 'false') return false;
+  if (enabled !== 'true') throw new Error(`Invalid ${profile.envPrefix}_ENABLED`);
+  return true;
+}
+function readsEnabledFlag(reads: unknown, profile: D1CacheProfile): boolean {
+  if (reads !== undefined && reads !== 'true' && reads !== 'false') throw new Error(`Invalid ${profile.envPrefix}_READS_ENABLED`);
+  return reads !== 'false';
+}
+function locationHintOf(raw: unknown, profile: D1CacheProfile): string {
+  const locationHint = raw ?? 'weur';
+  if (typeof locationHint !== 'string' || !hints.has(locationHint)) throw new Error(`Invalid ${profile.envPrefix}_LOCATION_HINT`);
+  return locationHint;
+}
 function cacheEnvironmentSettings(env: object, profile: D1CacheProfile) {
   const value = (suffix: string): unknown => Reflect.get(env, `${profile.envPrefix}_${suffix}`);
-  const enabled = value('ENABLED');
-  if (enabled === undefined || enabled === 'false') return null;
-  if (enabled !== 'true') throw new Error(`Invalid ${profile.envPrefix}_ENABLED`);
-  const reads = value('READS_ENABLED');
-  if (reads !== undefined && reads !== 'true' && reads !== 'false') throw new Error(`Invalid ${profile.envPrefix}_READS_ENABLED`);
-  const readsEnabled = reads !== 'false';
+  if (!enabledFlag(value('ENABLED'), profile)) return null;
+  const readsEnabled = readsEnabledFlag(value('READS_ENABLED'), profile);
   const { namespace, rawIds, generation } = requiredCacheInputs(value, profile);
   const map = databaseIdentities(rawIds, profile);
-  const locationHint = value('LOCATION_HINT') ?? 'weur';
-  if (typeof locationHint !== 'string' || !hints.has(locationHint)) throw new Error(`Invalid ${profile.envPrefix}_LOCATION_HINT`);
+  const locationHint = locationHintOf(value('LOCATION_HINT'), profile);
   const identities = new Map(map);
   return { namespace, generation, readsEnabled, locationHint, identities };
 }
@@ -202,20 +211,26 @@ export function d1PrismaCacheExtension(database: object, config: GeneratedCacheC
     } catch { /* Key callbacks use the strict path on failure. */ }
     return { regional, normalizedArgs, normalized };
   };
-  const unavailableDependencies = async (params: QueryParams, dependencies: readonly D1CacheRuntime[], dataPath: unknown, inBatch: boolean, prepared: { normalized: boolean; normalizedArgs: unknown }, fallbackOwner: boolean, waitDeadline?: number): Promise<unknown> => {
-    const { normalized, normalizedArgs } = prepared;
-    if (inBatch) return params.query(params.args);
-    if (fallbackOwner) {
-      if (waitDeadline !== undefined && Date.now() >= waitDeadline) throw new CacheFillTimeoutError();
-      return params.query(params.args);
-    }
-    let fallbackKey: string;
+  const fallbackIdentity = (params: QueryParams, dependencies: readonly D1CacheRuntime[], dataPath: unknown, prepared: { normalized: boolean; normalizedArgs: unknown }): string | null => {
     try {
-      const args = normalized ? normalizedArgs : scopedOptions.keyArgs ? scopedOptions.keyArgs(params.args) : params.args;
-      const identity = stableStringify([runtime.databaseId, runtime.generation, dependencies.map((item) => [item.databaseId, item.generation, item.coordinatorName]), scopedOptions.scope, params.model, params.operation, dataPath, args]);
-      if (new TextEncoder().encode(identity).byteLength > 32_768) return params.query(params.args);
-      fallbackKey = `dependency-prisma:${await sha256Hex(identity)}`;
-    } catch { return params.query(params.args); }
+      const args = prepared.normalized ? prepared.normalizedArgs : scopedOptions.keyArgs ? scopedOptions.keyArgs(params.args) : params.args;
+      return stableStringify([runtime.databaseId, runtime.generation, dependencies.map((item) => [item.databaseId, item.generation, item.coordinatorName]), scopedOptions.scope, params.model, params.operation, dataPath, args]);
+    } catch { return null; }
+  };
+  const fallbackKeyOf = async (identity: string): Promise<string | null> => {
+    try { return `dependency-prisma:${await sha256Hex(identity)}`; } catch { return null; }
+  };
+  const ownedFallback = (params: QueryParams, waitDeadline?: number): Promise<unknown> => {
+    if (waitDeadline !== undefined && Date.now() >= waitDeadline) throw new CacheFillTimeoutError();
+    return params.query(params.args);
+  };
+  const unavailableDependencies = async (params: QueryParams, dependencies: readonly D1CacheRuntime[], dataPath: unknown, inBatch: boolean, prepared: { normalized: boolean; normalizedArgs: unknown }, fallbackOwner: boolean, waitDeadline?: number): Promise<unknown> => {
+    if (inBatch) return params.query(params.args);
+    if (fallbackOwner) return ownedFallback(params, waitDeadline);
+    const identity = fallbackIdentity(params, dependencies, dataPath, prepared);
+    if (identity === null || new TextEncoder().encode(identity).byteLength > 32_768) return params.query(params.args);
+    const fallbackKey = await fallbackKeyOf(identity);
+    if (fallbackKey === null) return params.query(params.args);
     const deadline = waitDeadline ?? Date.now() + 30_000;
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new CacheFillTimeoutError();
@@ -233,6 +248,37 @@ export function d1PrismaCacheExtension(database: object, config: GeneratedCacheC
     if (regional && ((!queried && evidence.verifiedHit) || evidence.verifiedWrite) && sameSnapshots(snapshot, await inspect(dependencies))) await regionalWrite(regional, scopedOptions.regionalTtlMs, started, queried && evidence.sourceBookmarks ? { d1SessionCache:1, bookmarks:evidence.sourceBookmarks, value:tracked.value } : wrapD1SessionCacheValue(tracked.value, tracked.bookmarks));
     return tracked.value;
   };
+  const fillWaitOption = (waitDeadline?: number): { fillWaitMs?: number } => {
+    if (waitDeadline === undefined) return {};
+    const remaining = waitDeadline - Date.now();
+    if (remaining <= 0) throw new CacheFillTimeoutError();
+    return { fillWaitMs:remaining };
+  };
+  const trackedScopedQuery = (params: QueryParams, scoped: typeof base, evidence: PrismaCacheEvidence, state: { queried: boolean; started: number }) => trackD1SessionSource(async () => {
+    const value = await scoped.query.$allModels.$allOperations({ ...params, query: async (args) => {
+      state.queried = true;
+      state.started = Date.now();
+      const result = await withD1SessionAnchor([database, ...(scopedOptions.dependencies ?? [])], () => params.query(args));
+      evidence.sourceBookmarks = result.bookmarks;
+      return result.value;
+    } });
+    if (!state.queried && evidence.verifiedHit && evidence.hitBookmarks) advanceD1SessionBookmarks(evidence.hitBookmarks);
+    return value;
+  });
+  const strictScopedRead = async (params: QueryParams, dependencies: readonly D1CacheRuntime[], prepared: { regional: string | null; normalized: boolean; normalizedArgs: unknown }, dataPath: unknown, inBatch: boolean, fallbackOwner: boolean, waitDeadline?: number): Promise<unknown> => {
+    const { regional, normalized, normalizedArgs } = prepared;
+    const state = { queried: false, started: Date.now() };
+    const snapshot = await inspect(dependencies);
+    if (!snapshot) return unavailableDependencies(params, dependencies, dataPath, inBatch, { normalized, normalizedArgs }, fallbackOwner, waitDeadline);
+    const scope = dependencyScope(snapshot);
+    if (scope === null) return params.query(params.args);
+    const evidence: PrismaCacheEvidence = { verifiedHit:false, verifiedWrite:false };
+    const store = prismaScopedStore(runtime, dependencies, snapshot, evidence);
+    const fillWait = fillWaitOption(waitDeadline);
+    const scoped = createCacheExtension({ ...common, store, scope, ...fillWait, ...(normalized ? { keyArgs: () => normalizedArgs } : {}) });
+    const tracked = await trackedScopedQuery(params, scoped, evidence, state);
+    return completeScoped(regional, evidence, state.queried, snapshot, dependencies, state.started, tracked);
+  };
   const scopedOperation = async (params: Parameters<typeof operation>[0], fallbackOwner = false, waitDeadline?: number): Promise<unknown> => {
     if (params.model) scopedOptions.validateQuery?.(params.model, params.operation, params.args);
     if (!isScopedRead(params)) return operation(params);
@@ -240,33 +286,11 @@ export function d1PrismaCacheExtension(database: object, config: GeneratedCacheC
     const dependencies = dependencyRuntimes(database, scopedOptions.dependencies ?? []);
     if (!dependencies) return params.query(params.args);
     const { dataPath, inBatch } = queryPath(params);
-    const { regional, normalizedArgs, normalized } = await prepareRegional(params, dependencies, dataPath, inBatch);
-    const hit = await regionalRead(regional, scopedOptions.regionalTtlMs, decimal);
+    const prepared = await prepareRegional(params, dependencies, dataPath, inBatch);
+    const hit = await regionalRead(prepared.regional, scopedOptions.regionalTtlMs, decimal);
     const cached = admitD1RegionalHit(hit, runtime, dependencies);
     if (cached) return cached.value;
-    let started = Date.now();
-    const snapshot = await inspect(dependencies);
-    if (!snapshot) return unavailableDependencies(params, dependencies, dataPath, inBatch, { normalized, normalizedArgs }, fallbackOwner, waitDeadline);
-    const scope = dependencyScope(snapshot);
-    if (scope === null) return params.query(params.args);
-    const evidence: PrismaCacheEvidence = { verifiedHit:false, verifiedWrite:false };
-    let queried = false;
-    const store = prismaScopedStore(runtime, dependencies, snapshot, evidence);
-    const remaining = waitDeadline === undefined ? undefined : waitDeadline - Date.now();
-    if (remaining !== undefined && remaining <= 0) throw new CacheFillTimeoutError();
-    const scoped = createCacheExtension({ ...common, store, scope, ...(remaining === undefined ? {} : { fillWaitMs:remaining }), ...(normalized ? { keyArgs: () => normalizedArgs } : {}) });
-    const tracked = await trackD1SessionSource(async () => {
-      const value = await scoped.query.$allModels.$allOperations({ ...params, query: async (args) => {
-        queried = true;
-        started = Date.now();
-        const result = await withD1SessionAnchor([database, ...(scopedOptions.dependencies ?? [])], () => params.query(args));
-        evidence.sourceBookmarks = result.bookmarks;
-        return result.value;
-      } });
-      if (!queried && evidence.verifiedHit && evidence.hitBookmarks) advanceD1SessionBookmarks(evidence.hitBookmarks);
-      return value;
-    });
-    return completeScoped(regional, evidence, queried, snapshot, dependencies, started, tracked);
+    return strictScopedRead(params, dependencies, prepared, dataPath, inBatch, fallbackOwner, waitDeadline);
   };
   return { ...base, query:{ $allModels:{ $allOperations:(params) => scopedOperation(params) } } };
 }

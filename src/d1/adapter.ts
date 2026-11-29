@@ -26,23 +26,28 @@ function groupEnd(tokens: string[], index: number): number | null {
   return depth === 0 ? index : null;
 }
 
-function cteEnd(tokens: string[], index: number): number | null {
-  const word = (position: number) => tokens[position]?.toLowerCase();
-  if (!/^(?:[A-Za-z_][A-Za-z0-9_$]*|`[^`]+`|"[^"]+"|\[[^\]]+\])$/.test(tokens[index] ?? '')) return null;
-  index++;
-  if (tokens[index] === '(') {
-    const next = groupEnd(tokens, index);
-    if (next === null) return null;
-    index = next;
+const wordAt = (tokens: string[], position: number): string | undefined => tokens[position]?.toLowerCase();
+const cteName = /^(?:[A-Za-z_][A-Za-z0-9_$]*|`[^`]+`|"[^"]+"|\[[^\]]+\])$/;
+
+function cteBodyStart(tokens: string[], index: number): number | null {
+  if (!cteName.test(tokens[index] ?? '')) return null;
+  let next = index + 1;
+  if (tokens[next] === '(') {
+    const groupNext = groupEnd(tokens, next);
+    if (groupNext === null) return null;
+    next = groupNext;
   }
-  if (word(index++) !== 'as') return null;
-  if (word(index) === 'not') index++;
-  if (word(index) === 'materialized') index++;
-  if (tokens[index] !== '(' || !['select', 'with'].includes(word(index + 1) ?? '')) return null;
-  const bodyEnd = groupEnd(tokens, index);
-  if (bodyEnd === null) return null;
-  index = bodyEnd;
-  return index;
+  if (wordAt(tokens, next++) !== 'as') return null;
+  if (wordAt(tokens, next) === 'not') next++;
+  if (wordAt(tokens, next) === 'materialized') next++;
+  return next;
+}
+
+function cteEnd(tokens: string[], index: number): number | null {
+  const start = cteBodyStart(tokens, index);
+  if (start === null) return null;
+  if (tokens[start] !== '(' || !['select', 'with'].includes(wordAt(tokens, start + 1) ?? '')) return null;
+  return groupEnd(tokens, start);
 }
 
 function operationOf(tokens: string[], start = 0): string | undefined {
@@ -85,20 +90,28 @@ function writeTarget(tokens: string[], index: number): { name: string; next: num
   return target ? { name: target, next: index } : null;
 }
 
+const conflictActions = ['rollback', 'abort', 'replace', 'fail', 'ignore'];
+const requiredKeyword: Record<string, string | undefined> = { insert: 'into', delete: 'from' };
+
+function afterConflictClause(tokens: string[], operation: string, index: number): number | null {
+  if (operation === 'delete' || wordAt(tokens, index) !== 'or') return index;
+  return conflictActions.includes(wordAt(tokens, index + 1) ?? '') ? index + 2 : null;
+}
+
 function writePrefix(tokens: string[]): { operation: string; index: number } | null {
-  let index = 0;
-  const word = () => tokens[index]?.toLowerCase();
-  const operation = word();
+  const operation = wordAt(tokens, 0);
   if (operation !== 'insert' && operation !== 'update' && operation !== 'delete') return null;
-  index++;
-  if ((operation === 'insert' || operation === 'update') && word() === 'or') {
-    index++;
-    if (!['rollback', 'abort', 'replace', 'fail', 'ignore'].includes(word() ?? '')) return null;
-    index++;
-  }
-  if (operation === 'insert') { if (word() !== 'into') return null; index++; }
-  if (operation === 'delete') { if (word() !== 'from') return null; index++; }
-  return { operation, index };
+  const index = afterConflictClause(tokens, operation, 1);
+  if (index === null) return null;
+  const keyword = requiredKeyword[operation];
+  if (keyword === undefined) return { operation, index };
+  return wordAt(tokens, index) === keyword ? { operation, index: index + 1 } : null;
+}
+
+function tailNeedsFence(tokens: string[], operation: string, index: number): boolean {
+  if (operation === 'update') return wordAt(tokens, index) !== 'set';
+  if (operation === 'delete') return !['where', 'returning'].includes(wordAt(tokens, index) ?? '') && index !== tokens.length;
+  return false;
 }
 
 function needsWriteFence(sql: string, unrelatedWrites: ReadonlySet<string>): boolean {
@@ -106,15 +119,9 @@ function needsWriteFence(sql: string, unrelatedWrites: ReadonlySet<string>): boo
   if (tokens.includes(';')) return true;
   const prefix = writePrefix(tokens);
   if (!prefix) return true;
-  let { index } = prefix;
-  const { operation } = prefix;
-  const word = () => tokens[index]?.toLowerCase();
-  const target = writeTarget(tokens, index);
+  const target = writeTarget(tokens, prefix.index);
   if (!target || !unrelatedWrites.has(target.name)) return true;
-  index = target.next;
-  if (operation === 'update' && word() !== 'set') return true;
-  if (operation === 'delete' && !['where', 'returning'].includes(word() ?? '') && index !== tokens.length) return true;
-  return false;
+  return tailNeedsFence(tokens, prefix.operation, target.next);
 }
 
 export function fenceD1Writes(db: D1Database, options: { store: CacheStore; generation: string; policy: D1WritePolicy }): D1Database {

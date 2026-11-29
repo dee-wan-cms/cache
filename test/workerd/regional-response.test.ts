@@ -3,6 +3,28 @@ import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 import { resolve } from 'node:path';
 
+async function startWorker(contents: string, dir: string): Promise<Miniflare> {
+  const bundle = await build({ stdin:{ contents, resolveDir:resolve(__dirname, dir), loader:'ts' }, bundle:true, format:'esm', platform:'neutral', target:'es2022', external:['cloudflare:workers', 'node:async_hooks'], write:false });
+  const output = bundle.outputFiles[0];
+  if (!output) throw Error('bundle missing');
+  return new Miniflare({ modules:true, script:output.text, compatibilityDate:'2026-01-01', compatibilityFlags:['nodejs_compat'] });
+}
+function numberField(data: unknown, field: string, fallback: number): number {
+  if (!data || typeof data !== 'object' || !(field in data)) return fallback;
+  const value: unknown = Reflect.get(data, field);
+  return typeof value === 'number' ? value : fallback;
+}
+async function pollNumber(get: (path: string) => Promise<{ json(): Promise<unknown> }>, path: string, field: string, initial: number, reached: (value: number) => boolean): Promise<number> {
+  const deadline = Date.now() + 5000;
+  let current = initial;
+  while (Date.now() < deadline) {
+    current = numberField(await (await get(path)).json(), field, current);
+    if (reached(current)) break;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  return current;
+}
+
 const source = `
 import { cacheRegionalResponse } from './regional-response';
 let loads = 0;
@@ -11,10 +33,7 @@ export default { async fetch(request) {
 } };`;
 
 it('reuses an anonymous JSON response across HTTP invocations', async () => {
-  const bundle = await build({ stdin:{ contents:source, resolveDir:resolve(__dirname, '../../src/d1'), loader:'ts' }, bundle:true, format:'esm', platform:'neutral', target:'es2022', external:['cloudflare:workers', 'node:async_hooks'], write:false });
-  const output = bundle.outputFiles[0];
-  if (!output) throw Error('bundle missing');
-  const worker = new Miniflare({ modules:true, script:output.text, compatibilityDate:'2026-01-01', compatibilityFlags:['nodejs_compat'] });
+  const worker = await startWorker(source, '../../src/d1');
   try {
     expect(await (await worker.dispatchFetch('https://a.test/data')).json()).toEqual({ loads:1 });
     const warm = await worker.dispatchFetch('https://a.test/data');
@@ -43,10 +62,7 @@ export default { fetch(request, env, ctx) {
   incoming++;
   return handler(request, env, ctx);
 } };`;
-  const bundle = await build({ stdin:{ contents:workerSource, resolveDir:resolve(__dirname, '../../src'), loader:'ts' }, bundle:true, format:'esm', platform:'neutral', target:'es2022', external:['cloudflare:workers', 'node:async_hooks'], write:false });
-  const output = bundle.outputFiles[0];
-  if (!output) throw Error('bundle missing');
-  const worker = new Miniflare({ modules:true, script:output.text, compatibilityDate:'2026-01-01', compatibilityFlags:['nodejs_compat'] });
+  const worker = await startWorker(workerSource, '../../src');
   try {
     const state = async () => {
       const value: unknown = await (await worker.dispatchFetch('https://a.test/state')).json();
@@ -95,34 +111,16 @@ export default { async fetch(request, env, ctx) {
     } } }, async () => { calls++; return 1; });
   return Response.json({ value });
 } };`;
-  const bundle = await build({ stdin:{ contents:workerSource, resolveDir:resolve(__dirname, '../../src'), loader:'ts' }, bundle:true, format:'esm', platform:'neutral', target:'es2022', external:['cloudflare:workers', 'node:async_hooks'], write:false });
-  const output = bundle.outputFiles[0];
-  if (!output) throw Error('bundle missing');
-  const worker = new Miniflare({ modules:true, script:output.text, compatibilityDate:'2026-01-01', compatibilityFlags:['nodejs_compat'] });
+  const worker = await startWorker(workerSource, '../../src');
   try {
     const get = (path: string) => worker.dispatchFetch(`https://cache.test${path}`);
     expect(await (await get('/value')).json()).toEqual({ value:1 });
     await get('/time?value=104500');
     const hits = await Promise.all([get('/value'), get('/value')]);
     expect(await Promise.all(hits.map((response) => response.json()))).toEqual([{ value:1 }, { value:1 }]);
-    const deadline = Date.now() + 5000;
-    let calls = 0;
-    while (Date.now() < deadline) {
-      const state: unknown = await (await get('/state')).json();
-      if (state && typeof state === 'object' && 'calls' in state && typeof state.calls === 'number') calls = state.calls;
-      if (calls === 2) break;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    expect(calls).toBe(2);
+    expect(await pollNumber(get, '/state', 'calls', 0, (calls) => calls === 2)).toBe(2);
     await get('/release');
-    const end = Date.now() + 5000;
-    let value = 1;
-    while (Date.now() < end && value !== 2) {
-      const result: unknown = await (await get('/value')).json();
-      if (result && typeof result === 'object' && 'value' in result && typeof result.value === 'number') value = result.value;
-      if (value !== 2) await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    expect(value).toBe(2);
+    expect(await pollNumber(get, '/value', 'value', 1, (value) => value === 2)).toBe(2);
     expect(await (await get('/state')).json()).toEqual({ calls:2 });
   } finally { await worker.dispose(); }
 });
