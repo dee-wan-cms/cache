@@ -1,3 +1,10 @@
+## [2.6.1](https://github.com/dee-wan-cms/cache/compare/v2.6.0...v2.6.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **d1:** claim Prisma admission from the waiter's own continuation ([74204f9](https://github.com/dee-wan-cms/cache/commit/74204f994b77c7554e0292ad01609a2110583339))
+
 # [2.6.0](https://github.com/dee-wan-cms/cache/compare/v2.5.0...v2.6.0) (2026-11-29)
 
 
