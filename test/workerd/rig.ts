@@ -42,6 +42,7 @@ export interface Rig {
   statusWithoutToken(): Promise<number>;
   reset(): Promise<void>;
   run(body: Record<string, unknown>, worker?: WorkerName): Promise<RunResult>;
+  admission(path: string, signal?: AbortSignal): Promise<FixtureResponse>;
   abortableRun(body: Record<string, unknown>, signal: AbortSignal): Promise<void>;
 }
 
@@ -141,6 +142,10 @@ export async function startRig(): Promise<Rig> {
     reset: async () => {
       for (const table of tables) await db.prepare(`DELETE FROM "${table}"`).run();
       await db.prepare("DELETE FROM sqlite_sequence").run().catch(() => undefined);
+    },
+    admission: async (path, signal) => {
+      const address = await mf.ready;
+      return fetch(new URL(`/admission/${path}`, address), { signal, headers:{ 'x-smoke-token':SMOKE_TOKEN } });
     },
     abortableRun: async (body, signal) => {
       const address = await mf.ready;

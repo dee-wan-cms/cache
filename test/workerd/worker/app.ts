@@ -678,6 +678,35 @@ const barrierRoute: RouteHandler = async (request, env, _ctx, url) => {
 };
 const runRoute: RouteHandler = async (request, env, ctx) => (request.method === "POST" ? run(await request.json<RunRequest>(), env, ctx) : undefined);
 
+const admission = { entered:0, ran:[] as string[], released:false };
+const admissionHandler = wrapD1ReadSessionHandler(async (request: Request, env: Env & { SESSION_IDS: string }) => {
+  const url = new URL(request.url);
+  const label = url.searchParams.get('label') ?? '';
+  if (url.pathname === '/admission/reset') {
+    admission.entered = 0;
+    admission.ran = [];
+    admission.released = false;
+    return Response.json({ ok:true });
+  }
+  if (url.pathname === '/admission/release') { admission.released = true; return Response.json({ ok:true }); }
+  if (url.pathname === '/admission/status') return Response.json({ entered:admission.entered, ran:admission.ran });
+  const admitted = runD1SessionOperation(env.DB, async () => {
+    if (url.pathname === '/admission/hold') {
+      admission.entered++;
+      while (!admission.released) await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    admission.ran.push(label);
+  });
+  if (url.pathname === '/admission/detach') {
+    admitted.catch(() => undefined);
+    return Response.json({ label });
+  }
+  await admitted;
+  return Response.json({ label });
+}, sessionOptions);
+const admissionRoute: RouteHandler = (request, env, ctx) =>
+  admissionHandler(request, { ...env, SESSION_IDS:JSON.stringify({ DB:'00000000-0000-0000-0000-000000000001' }) }, ctx);
+
 const exactRoutes = new Map<string, RouteHandler>([
   ['/warm-abort/status', warmAbortStatus],
   ['/warm-abort/release', warmAbortRelease],
@@ -690,7 +719,7 @@ const exactRoutes = new Map<string, RouteHandler>([
   ['/run', runRoute],
 ]);
 
-const routeFor = (pathname: string): RouteHandler | undefined => exactRoutes.get(pathname) ?? (pathname.startsWith('/warm-abort/') ? warmAbortFetch : undefined);
+const routeFor = (pathname: string): RouteHandler | undefined => exactRoutes.get(pathname) ?? (pathname.startsWith('/admission/') ? admissionRoute : undefined) ?? (pathname.startsWith('/warm-abort/') ? warmAbortFetch : undefined);
 
 const smokeForbidden = (request: Request, env: Env) => env.SMOKE_TOKEN !== undefined && request.headers.get("x-smoke-token") !== env.SMOKE_TOKEN;
 

@@ -213,3 +213,20 @@ it('uses the built strict-primary API for native D1 mutation, Prisma cache reads
   expect(result.aliasTotal).toBe(1);
   expect(result.cacheHits).toBeGreaterThan(written.cacheHits);
 });
+
+it('admits the next request promptly after a queued request ended without its admission', async () => {
+  await rig.admission('reset');
+  const holder = rig.admission('hold?label=holder');
+  await until(async () => (await (await rig.admission('status')).json()) as { entered:number }, (value) => value.entered === 1, 'holder admitted');
+  expect((await rig.admission('detach?label=detached')).status).toBe(200);
+  const waiting = rig.admission('wait?label=next');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const released = Date.now();
+  await rig.admission('release');
+  const next = await waiting;
+  expect(next.status, await next.clone().text()).toBe(200);
+  expect(Date.now() - released).toBeLessThan(1000);
+  expect((await holder).status).toBe(200);
+  const status = await (await rig.admission('status')).json() as { ran:string[] };
+  expect(status.ran).not.toContain('detached');
+});
