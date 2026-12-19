@@ -262,7 +262,7 @@ function bypassLeaseRequest(request: Request, config: LeaseConfig, url: URL, hea
 }
 export function createReadResponseLease<Env, Context>(handler: (request: Request, env: Env, context: Context) => Promise<Response>, resolve: (env: Env) => ResolvedLease | null): (request: Request, env: Env, context: Context) => Promise<Response> {
   const pending = new Map<string, { valid: boolean; task: Promise<void> }>();
-  type ColdOwner = { valid: boolean; background: boolean; done: Promise<void>; barrier?: Promise<void>; put?: Promise<void> };
+  type ColdOwner = { valid: boolean; background: boolean; finished: boolean; barrier?: Promise<void>; put?: Promise<void> };
   const cold = new Map<string, ColdOwner>();
   let foreground = 0;
   const warming = createResponseWarmup<Env, Context>((request, env, context) => runIsolatedD1Session(request, () => wrapped(request, env, context)), () => foreground === 0);
@@ -424,15 +424,21 @@ export function createReadResponseLease<Env, Context>(handler: (request: Request
         const replace = shouldReplaceCold();
         const waitForCold = async (previousCold: ColdOwner): Promise<Response> => {
           if (request.signal.aborted) throw request.signal.reason;
-          let timer: ReturnType<typeof setTimeout> | undefined;
           let onAbort: (() => void) | undefined;
           let timedOut = false;
+          const deadline = Date.now() + Math.min(ttl, warming.isInternal(request) ? 5000 : 100);
+          let timer: ReturnType<typeof setTimeout> | undefined;
           try {
-            await Promise.race([
-              previousCold.done,
-              new Promise<void>((resolve) => { timer = setTimeout(() => { timedOut = true; resolve(); }, Math.min(ttl, warming.isInternal(request) ? 5000 : 100)); }),
-              new Promise<void>((resolve) => { onAbort = () => resolve(); request.signal.addEventListener('abort', onAbort, { once:true }); }),
-            ]);
+            await new Promise<void>((resolve) => {
+              onAbort = () => resolve();
+              request.signal.addEventListener('abort', onAbort, { once:true });
+              const poll = () => {
+                if (previousCold.finished) return resolve();
+                if (Date.now() >= deadline) { timedOut = true; return resolve(); }
+                timer = setTimeout(poll, 5);
+              };
+              poll();
+            });
           } finally {
             if (timer !== undefined) clearTimeout(timer);
             if (onAbort) request.signal.removeEventListener('abort', onAbort);
@@ -447,11 +453,10 @@ export function createReadResponseLease<Env, Context>(handler: (request: Request
           if (priorRefresh) priorRefresh.valid = false;
           const canOwnCold = (): boolean => (!previousCold || replace) && (!independent || replace) && (replace || cold.size < 1024);
           const beginColdOwner = () => {
-            let finish: (() => void) | undefined;
             const barrier = replace ? (previousCold?.put ?? previousCold?.barrier)?.catch(() => undefined) : undefined;
             const owner: ColdOwner | undefined =
               canOwnCold()
-              ? { valid:true, background:warming.isInternal(request), barrier, done:new Promise<void>((resolve) => { finish = resolve; }) } : undefined;
+              ? { valid:true, background:warming.isInternal(request), finished:false, barrier } : undefined;
             if (owner) cold.set(key, owner);
             const release = () => {
               if (!owner) return;
@@ -460,7 +465,7 @@ export function createReadResponseLease<Env, Context>(handler: (request: Request
               const outstanding = owner.put ?? owner.barrier;
               if (outstanding) void outstanding.then(cleanup, cleanup);
               else cleanup();
-              finish?.();
+              owner.finished = true;
             };
             const onAbort = () => { if (owner) owner.valid = false; release(); };
             if (owner) {

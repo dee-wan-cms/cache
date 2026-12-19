@@ -62,6 +62,26 @@ it('coalesces simultaneous eligible misses and rereads the filled lease', async 
   expect(handler).toHaveBeenCalledTimes(1);
 });
 
+it('waiter never awaits a promise created by the owning request', async () => {
+  let release = () => {};
+  let entered = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const ready = new Promise<void>((resolve) => { entered = resolve; });
+  const handler = vi.fn(async () => { entered(); await held; limitReadResponseLeaseUntil(Date.now() + 3000); return Response.json({ value:1 }); });
+  const wrapped = wrapReadResponseLease(handler, { ...policy, namespace:'cold-foreign-promise' });
+  const crossRequest = new Error('This promise was created by a request that has since ended, so it can never settle.');
+  const first = wrapped(request(), {}, undefined);
+  await ready;
+  const realRace = Promise.race.bind(Promise);
+  const race = vi.spyOn(Promise, 'race').mockImplementation((values: Iterable<unknown>) => { const list = [...values]; return list.length === 3 ? Promise.reject(crossRequest) : realRace(list); });
+  try {
+    const second = wrapped(request(), {}, undefined);
+    setTimeout(release, 20);
+    const responses = await Promise.all([first, second]);
+    expect(await Promise.all(responses.map((response) => response.json()))).toEqual([{ value:1 }, { value:1 }]);
+    expect(handler).toHaveBeenCalledOnce();
+  } finally { race.mockRestore(); release(); }
+});
 it('lets a timed-out foreground waiter replace a stalled owner and fill the lease', async () => {
   const nextTurn = setImmediate;
   vi.useFakeTimers();
