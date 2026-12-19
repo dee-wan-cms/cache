@@ -1,3 +1,10 @@
+## [2.6.2](https://github.com/dee-wan-cms/cache/compare/v2.6.1...v2.6.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **lease:** poll cold owner state instead of awaiting its promise ([ac5428b](https://github.com/dee-wan-cms/cache/commit/ac5428b1a28ca01b6f8101e3bdc2a3b49ed6cb61))
+
 ## [2.6.1](https://github.com/dee-wan-cms/cache/compare/v2.6.0...v2.6.1) (2026-12-02)
 
 
