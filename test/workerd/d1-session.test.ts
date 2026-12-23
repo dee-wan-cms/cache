@@ -238,9 +238,9 @@ const expectAdmitted = async (path: string) => {
   expect(response.status, await response.clone().text()).toBe(200);
   expect(Date.now() - started).toBeLessThan(10_000);
 };
-const cancelHolder = async (path: string) => {
+const cancelHolder = async (path: string, label = 'cancelled') => {
   await rig.admission('reset');
-  const cancelled = await rig.admission(`cancel?holder=${path}&label=cancelled`);
+  const cancelled = await rig.admission(`cancel?holder=${path}&label=${label}`);
   expect(await cancelled.json()).toEqual({ holder:'cancelled' });
   await rig.admission('release');
 };
@@ -290,7 +290,23 @@ it('serves Prisma reads after a request was cancelled inside a Prisma query', as
   await cancelHolder('prisma');
   await expectAdmitted('prisma?label=next');
   await expectAdmitted('prisma?label=after');
-  expect((await admissionStatus()).ran).toEqual(['next', 'after']);
+  expect((await admissionStatus()).ran).toEqual(['cancelled', 'next', 'after']);
+});
+
+it('serves the same Prisma read after the request filling it was cancelled', async () => {
+  await rig.reset();
+  await cancelHolder('prisma', 'shared-key');
+  await expectAdmitted('prisma?label=shared-key');
+  expect((await admissionStatus()).entered).toBe(1);
+});
+
+it('closes the fence of a Prisma write whose request was cancelled in the middle', async () => {
+  await rig.reset();
+  await cancelHolder('prisma-write', 'cancelled-write');
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  expect(await (await rig.admission('fence')).json()).toBe(false);
+  const written = await (await rig.session('cancelled-write')).json() as { rows:unknown[] };
+  expect(written.rows).toHaveLength(1);
 });
 
 it('admits the next request after a response ended the request that still held the admission', async () => {

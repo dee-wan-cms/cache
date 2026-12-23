@@ -4,6 +4,7 @@ import { isD1BindingName, type D1CacheProfile } from './profile';
 import type { CacheSessionHooks } from '../core/types';
 import { isReadonly } from './adapter';
 import { hasCacheBypass } from './request-freshness';
+import { currentWaitUntil, runWithRequestLifetime, runWithWaitUntil, type WaitUntil } from './request-lifetime';
 import { hasEarlierWaiter, holdAdmission, queueForAdmission, wakeAdmissionQueue, type AdmissionHolder, type AdmissionQueue } from './admission';
 import { D1_BOOKMARK_HEADER, mergeD1Bookmarks, parseD1Bookmarks, decodeD1Bookmarks, serializeD1Bookmarks, type D1Bookmarks } from './bookmarks';
 
@@ -12,7 +13,7 @@ type DatabaseInfo = { id: string; db: D1Database; primary: boolean; primaryOnly:
 const storage = new AsyncLocalStorage<SessionContext | undefined>();
 const tracking = new AsyncLocalStorage<D1Bookmarks>();
 const primarySource = new AsyncLocalStorage<Set<string>>();
-type AdmissionGroup = { token: object | undefined; context: SessionContext | undefined; holders: Set<AdmissionHolder>; tracker: D1Bookmarks; trackers: Map<D1Bookmarks, number>; primary?: Set<string>; ambiguous: boolean };
+type AdmissionGroup = { token: object | undefined; context: SessionContext | undefined; waitUntil: WaitUntil | undefined; holders: Set<AdmissionHolder>; tracker: D1Bookmarks; trackers: Map<D1Bookmarks, number>; primary?: Set<string>; ambiguous: boolean };
 type AdmissionGate = AdmissionQueue & { active?: AdmissionGroup };
 const admissionScope = new AsyncLocalStorage<{ group: AdmissionGroup; tracker?: D1Bookmarks }>();
 const prismaScope = new AsyncLocalStorage<object>();
@@ -90,7 +91,7 @@ function claimAdmission(gate: AdmissionGate, id: string, ticket: number, token: 
   const active = gate.active;
   if (active) return isReentrantAdmission(active, token) || (token && active.token === token) ? enterAdmission(gate, id, active) : undefined;
   if (hasEarlierWaiter(gate, ticket)) return undefined;
-  const group: AdmissionGroup = { token, context, holders: new Set(), tracker: {}, trackers: new Map(), ambiguous: false };
+  const group: AdmissionGroup = { token, context, waitUntil: currentWaitUntil(), holders: new Set(), tracker: {}, trackers: new Map(), ambiguous: false };
   gate.active = group;
   admitted.set(id, group);
   trackerGroups.set(group.tracker, group);
@@ -151,7 +152,7 @@ export function prismaD1SessionDatabase(database: D1Database): D1Database {
   if (!info) return database;
   const invoke = <T>(operation: () => T): T => {
     const admission = admitted.get(info.id);
-    return storage.run(admission?.context, () => admission ? tracking.run(admission.tracker, () => admission.primary ? primarySource.run(admission.primary, operation) : operation()) : operation());
+    return storage.run(admission?.context, () => admission ? runWithWaitUntil(admission.waitUntil, () => tracking.run(admission.tracker, () => admission.primary ? primarySource.run(admission.primary, operation) : operation())) : operation());
   };
   const statements = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
   const wrapStatement = (statement: D1PreparedStatement): D1PreparedStatement => {
@@ -348,6 +349,8 @@ async function serialSession<T>(context: SessionContext, id: string, operation: 
 }
 
 export function wrapD1SessionCacheValue(value: unknown, source?: D1Bookmarks): unknown {
+  // A closed session can no longer key its reads, so a reader without a session may find this value.
+  if (storage.getStore()?.closed) return value;
   const bookmarks = source ?? tracking.getStore() ?? d1SessionBookmarks();
   if (bookmarks && (ambiguousTrackers.has(bookmarks) || admissionScope.getStore()?.group.ambiguous)) return { d1SessionCache:0 };
   return bookmarks ? { d1SessionCache: 1, bookmarks, value } : value;
@@ -638,7 +641,7 @@ export function sessionD1Env<Env extends object>(env: Env, options: D1ReadSessio
 }
 
 export function wrapD1ReadSessionHandler<Env extends object, Context>(handler: (request: Request, env: Env, context: Context) => Promise<Response>, options: D1ReadSessionOptions): (request: Request, env: Env, context: Context) => Promise<Response> {
-  return async (request, env, context) => {
+  return (request, env, context) => runWithRequestLifetime(context, async () => {
     if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') return handler(request, env, context);
     if (Reflect.get(env, options.databaseIdsEnv) === undefined) return handler(request, env, context);
     const scoped = sessionD1Env(env, options);
@@ -662,5 +665,5 @@ export function wrapD1ReadSessionHandler<Env extends object, Context>(handler: (
         return new Response(response.body, { status:response.status, statusText:response.statusText, headers });
       } finally { sessionContext.closed = true; }
     });
-  };
+  });
 }

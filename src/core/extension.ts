@@ -153,6 +153,13 @@ export function createCacheExtension(options: CacheExtensionOptions) {
     return { args, entityFences, fences, key, model, operation, query };
   }
 
+  function retain<T>(task: Promise<T>): Promise<T> {
+    if (!options.waitUntil) return task;
+    try { options.waitUntil(task.then(() => undefined, () => undefined)); }
+    catch (error) { report(error, "waitUntil"); }
+    return task;
+  }
+
   const release = (key: string, lockToken: string): Promise<void> =>
     store.release({ key, lockToken }).catch((error) => report(error, "release"));
 
@@ -284,12 +291,7 @@ export function createCacheExtension(options: CacheExtensionOptions) {
       const fillMiss = (response: Extract<ReadResponse, { kind: "miss" }>): Promise<unknown> | null => {
         if (response.lockToken) {
           const token = response.lockToken;
-          const task = trackLocalFill(localIdentity, localKey, lockMs, () => fill(ctx, token, response.epochs));
-          if (options.waitUntil) {
-            try { options.waitUntil(task.then(() => undefined, () => undefined)); }
-            catch (error) { report(error, "waitUntil"); }
-          }
-          return task;
+          return trackLocalFill(localIdentity, localKey, lockMs, () => fill(ctx, token, response.epochs));
         }
         if (response.pending) {
           if (pendingOwner || fallbackOwner) return query(args);
@@ -364,7 +366,7 @@ export function createCacheExtension(options: CacheExtensionOptions) {
       },
       async $cacheRawWrite<T>(target: InvalidationTarget, run: () => Promise<T>): Promise<T> {
         const fences = targetFences(target);
-        return enabled ? withLease(fences, run) : run();
+        return enabled ? retain(withLease(fences, run)) : run();
       },
     },
     name: "dee-wan-cache",
@@ -375,10 +377,10 @@ export function createCacheExtension(options: CacheExtensionOptions) {
           if (!model) return query(args);
           const { dataPath, inBatch } = internalParams(params);
           if (READ_OPERATIONS.has(operation) && isCacheable(model) && !inBatch) {
-            return handleRead(model, operation, args, query, dataPath);
+            return retain(handleRead(model, operation, args, query, dataPath));
           }
           if (WRITE_OPERATIONS.has(operation) && enabled) {
-            return withLease(planFences(planWrite(config, model, operation, args)), () => query(args));
+            return retain(withLease(planFences(planWrite(config, model, operation, args)), () => query(args)));
           }
           return query(args);
         },

@@ -60,9 +60,10 @@ export const hasEarlierWaiter = (queue: AdmissionQueue, ticket: number): boolean
 function probeHolders(queue: AdmissionQueue): void {
   const now = Date.now();
   const elapsed = now - (queue.probedAt ?? -Infinity);
-  // A clock that steps back must not stop the questions until it catches up.
   if (elapsed >= 0 && elapsed < PROBE_MS) return;
   queue.probedAt = now;
+  // A clock that steps back restarts the pace. It neither stops the questions nor counts as silence.
+  if (elapsed < 0) return;
   for (const holder of [...queue.holders()]) {
     if (holder.unanswered >= PROBE_LIMIT) holder.release();
     else {

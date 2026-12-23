@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { CacheStore, GeneratedCacheConfig, ReadResponse } from "../../src/core/types";
 
@@ -318,4 +318,22 @@ it.each([
   expect((await Promise.all([run(load), run(load)])).sort()).toEqual([1, 2]);
   expect(sources).toBe(2);
   expect(max).toBe(1);
+});
+
+it('retains a read before the coordinator answers it and a write until its fence is closed', async () => {
+  let answer!: (response: ReadResponse) => void;
+  const { calls, store } = recordingStore({ read:() => new Promise<ReadResponse>((resolve) => { answer = resolve; }) });
+  const retained: Promise<unknown>[] = [];
+  const extension = createCacheExtension({ config, store, waitUntil:(task) => { retained.push(task); } });
+  const operation = extension.query.$allModels.$allOperations;
+  const reading = operation({ args:{ where:{ id:1 } }, model:'User', operation:'findUnique', query:async () => ({ id:1 }) });
+  expect(retained).toHaveLength(1);
+  await vi.waitFor(() => expect(answer).toBeTypeOf('function'));
+  answer(miss);
+  await reading;
+  const writing = operation({ args:{ data:{} }, model:'User', operation:'create', query:async () => ({ id:2 }) });
+  expect(retained).toHaveLength(2);
+  await retained[1];
+  expect(calls.at(-1)?.[0]).toBe('endWrite');
+  await writing;
 });

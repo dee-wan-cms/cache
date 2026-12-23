@@ -13,6 +13,7 @@ import { boundedValue, dependencyRuntimes, inspect, sameSnapshots, admitD1Region
 import { d1CacheRuntime, registerD1CacheRuntime, type D1CacheRuntime } from './runtime';
 import { boundedD1Store } from './bounded-store';
 import { regionalKey, regionalRead, regionalWrite } from './regional';
+import { finishDespiteCancel } from './request-lifetime';
 import { readTargets } from '../core/targets';
 import { registerD1SessionAlias, d1SessionBookmarkFloor, wrapD1SessionCacheValue, unwrapD1SessionCacheValue, advanceD1SessionBookmarks, trackD1SessionSource, d1SessionResponseBookmarks, runIsolatedD1Session, withD1SessionAnchor } from './session';
 
@@ -281,7 +282,7 @@ export function d1PrismaCacheExtension(database: object, config: GeneratedCacheC
   };
   const scopedOperation = async (params: Parameters<typeof operation>[0], fallbackOwner = false, waitDeadline?: number): Promise<unknown> => {
     if (params.model) scopedOptions.validateQuery?.(params.model, params.operation, params.args);
-    if (!isScopedRead(params)) return operation(params);
+    if (!isScopedRead(params)) return finishDespiteCancel(operation(params));
     if (!validScope()) return params.query(params.args);
     const dependencies = dependencyRuntimes(database, scopedOptions.dependencies ?? []);
     if (!dependencies) return params.query(params.args);
@@ -290,7 +291,7 @@ export function d1PrismaCacheExtension(database: object, config: GeneratedCacheC
     const hit = await regionalRead(prepared.regional, scopedOptions.regionalTtlMs, decimal);
     const cached = admitD1RegionalHit(hit, runtime, dependencies);
     if (cached) return cached.value;
-    return strictScopedRead(params, dependencies, prepared, dataPath, inBatch, fallbackOwner, waitDeadline);
+    return finishDespiteCancel(strictScopedRead(params, dependencies, prepared, dataPath, inBatch, fallbackOwner, waitDeadline));
   };
   return { ...base, query:{ $allModels:{ $allOperations:(params) => scopedOperation(params) } } };
 }

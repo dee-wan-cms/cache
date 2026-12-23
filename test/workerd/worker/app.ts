@@ -408,9 +408,15 @@ let sessionClientCount = 0;
 let sessionCacheHits = 0;
 let sessionSourceReads = 0;
 let sessionCacheWrites = 0;
-function createSessionClient(database: D1Database, env: Env, beforeRead?: () => Promise<void>, onAdmission?: (operation: string) => void, hook = false, beforeSource?: () => Promise<void>) {
+function admittedSessionClient(database: D1Database, env: Env, beforeRead?: () => Promise<void>, onAdmission?: (operation: string) => void, beforeSource?: () => Promise<void>) {
   const underlying = createDurableObjectStore(env.COORDINATOR, { name:'session-prisma-cache' });
-  const store: CacheStore = { ...underlying, async write(input) { sessionCacheWrites++; return underlying.write(input); }, async read(input) {
+  const store: CacheStore = { ...underlying, async beginWrite(input) {
+    await underlying.beginWrite(input);
+    if (admission.holdsWrites) {
+      admission.entered++;
+      await sleep(300);
+    }
+  }, async write(input) { sessionCacheWrites++; return underlying.write(input); }, async read(input) {
     if (beforeRead) await beforeRead();
     const result = await underlying.read(input);
     if (result.kind === 'hit') sessionCacheHits++;
@@ -432,6 +438,10 @@ function createSessionClient(database: D1Database, env: Env, beforeRead?: () => 
   } });
   const base = new PrismaClient({ adapter:new PrismaD1(countedDatabase) });
   const admitted = base.$extends({ query:{ $allOperations({ args, query, operation }) { onAdmission?.(operation); return runD1SessionOperation(fenced, async () => query(args)); } } });
+  return { admitted, fenced, store };
+}
+function createSessionClient(database: D1Database, env: Env, beforeRead?: () => Promise<void>, onAdmission?: (operation: string) => void, hook = false, beforeSource?: () => Promise<void>) {
+  const { admitted, fenced, store } = admittedSessionClient(database, env, beforeRead, onAdmission, beforeSource);
   return hook ? admitted.$extends(createCacheExtension({ config:cacheConfig, store, generation:'1', scope:'session-hook', decimal:Prisma.Decimal, sessionCache:d1SessionCacheHooks(fenced) })) : withD1PrismaCache(admitted, fenced, cacheConfig, { scope:'session-test' }, Prisma.Decimal);
 }
 const sessionClients = new WeakMap<D1Database, ReturnType<typeof createSessionClient>>();
@@ -679,7 +689,7 @@ const barrierRoute: RouteHandler = async (request, env, _ctx, url) => {
 };
 const runRoute: RouteHandler = async (request, env, ctx) => (request.method === "POST" ? run(await request.json<RunRequest>(), env, ctx) : undefined);
 
-const admission = { entered:0, ran:[] as string[], released:false };
+const admission = { entered:0, ran:[] as string[], released:false, holdsWrites:false };
 const latentClients = new WeakMap<D1Database, ReturnType<typeof createSessionClient>>();
 function latentClientFor(env: Env): ReturnType<typeof createSessionClient> {
   const existing = latentClients.get(env.DB);
@@ -698,6 +708,7 @@ const admissionHandler = wrapD1ReadSessionHandler(async (request: Request, env: 
     admission.entered = 0;
     admission.ran = [];
     admission.released = false;
+    admission.holdsWrites = false;
     return Response.json({ ok:true });
   }
   if (url.pathname === '/admission/release') { admission.released = true; return Response.json({ ok:true }); }
@@ -714,6 +725,15 @@ const admissionHandler = wrapD1ReadSessionHandler(async (request: Request, env: 
     const signal = AbortSignal.timeout(Number(url.searchParams.get('after')));
     const headers = { 'x-smoke-token':env.SMOKE_TOKEN ?? '' };
     return Response.json({ waiter:await env.SELF.fetch(`http://rig/admission/wait?label=${label}`, { signal, headers }).then(() => 'answered', () => 'gave up') });
+  }
+  if (url.pathname === '/admission/fence') {
+    const state = await createDurableObjectStore(env.COORDINATOR, { name:'session-prisma-cache' }).inspectFences?.({ fences:['g'], generation:'1' });
+    return Response.json(state?.pending);
+  }
+  if (url.pathname === '/admission/prisma-write') {
+    admission.holdsWrites = true;
+    await admittedSessionClient(env.DB, env).admitted.user.create({ data:{ email:`${label}@example.test`, name:label } });
+    return Response.json({ label });
   }
   if (url.pathname === '/admission/prisma') {
     const rows = await latentClientFor(env).user.findMany({ where:{ name:label } });

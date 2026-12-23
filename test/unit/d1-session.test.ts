@@ -6,6 +6,9 @@ import { createCacheExtension } from '../../src/core/extension';
 import { CONFIG_FORMAT } from '../../src/core/limits';
 import type { CacheStore, GeneratedCacheConfig } from '../../src/core/types';
 import { D1_PRIMARY_ONLY_BINDINGS_SUPPORTED, prismaD1SessionDatabase, registerD1SessionAlias, runD1SessionOperation, runD1PrismaScope, d1SessionCacheHooks, sessionD1Env, wrapD1ReadSessionHandler } from '../../src/d1/session';
+import { createD1CacheRuntime } from '../../src/d1/env';
+import { cacheD1Read } from '../../src/d1/read';
+import { runWithRequestLifetime } from '../../src/d1/request-lifetime';
 import { D1_BOOKMARK_HEADER } from '../../src/d1/bookmarks';
 
 const id = '00000000-0000-0000-0000-000000000001';
@@ -610,4 +613,33 @@ describe('strict primary-only configuration boundaries', () => {
     expect((await ordinary.withSession('first-unconstrained').prepare('SELECT 2').first<{ source:string }>())?.source).toBe('first-unconstrained');
     expect(anchors).toEqual(['first-unconstrained']);
   });
+});
+
+function fencedSession() {
+  const store: CacheStore = {
+    beginWrite:async () => undefined, endWrite:async () => undefined, invalidate:async () => undefined, release:async () => undefined,
+    inspectFences:async () => ({ epochs:{ g:0 }, pending:false }),
+    read:async () => ({ kind:'miss', epochs:{ g:0 }, lockHeldForMs:null, lockToken:'lock', pending:false }),
+    write:async () => ({ ok:true }),
+  };
+  const profile = { ...options, envPrefix:'TEST', coordinatorNamePrefix:'test:', coordinatorClass:'CacheCoordinator', readModels:[], unfencedWriteTables:[] };
+  const facade = sessionD1Env({ DB:mockDatabase().db, IDS:JSON.stringify({ DB:id }) }, options).DB;
+  return createD1CacheRuntime(facade, { store, databaseId:id, generation:'1', profile });
+}
+
+it('retains a Prisma write in the request that was admitted, whatever context the engine runs it in', async () => {
+  const database = fencedSession();
+  const prisma = prismaD1SessionDatabase(database);
+  const admitted: Promise<unknown>[] = [];
+  const other: Promise<unknown>[] = [];
+  await runWithRequestLifetime({ waitUntil:(task: Promise<unknown>) => admitted.push(task) }, () => runD1SessionOperation(database, async () => {
+    await runWithRequestLifetime({ waitUntil:(task: Promise<unknown>) => other.push(task) }, () => prisma.prepare('UPDATE item SET value = 1').run());
+  }));
+  expect(admitted).toHaveLength(1);
+  expect(other).toHaveLength(0);
+});
+
+it('answers a cached read although the host refuses to retain it', async () => {
+  const context = { waitUntil() { throw new Error('refused'); } };
+  await expect(runWithRequestLifetime(context, () => cacheD1Read(fencedSession(), { key:'k', scope:'s' }, async () => 'value'))).resolves.toBe('value');
 });

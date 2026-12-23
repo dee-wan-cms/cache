@@ -7,6 +7,7 @@ import { MAX_VALUE_BYTES } from '../core/limits';
 import { d1CacheRuntime, type D1CacheRuntime } from './runtime';
 import { regionalKey, regionalRead, regionalWrite } from './regional';
 import { limitRegionalDataUntil } from './regional-deadline';
+import { finishDespiteCancel } from './request-lifetime';
 import { wrapD1SessionCacheValue, unwrapD1SessionCacheValue, advanceD1SessionBookmarks, d1SessionBookmarkFloor, trackD1SessionSource, runPrimaryD1SessionSource } from './session';
 import type { ReadRequest, ReadResponse } from '../core/types';
 
@@ -99,7 +100,7 @@ export function admitD1RegionalHit(hit: Awaited<ReturnType<typeof regionalRead>>
 }
 
 export function cacheD1Read<T>(database: D1Database, options: D1ReadOptions<T>, load: () => Promise<T>): Promise<T> {
-  return cacheD1ReadInternal(database, options, load, false);
+  return finishDespiteCancel(cacheD1ReadInternal(database, options, load, false));
 }
 
 type FillHit = Extract<ReadResponse, { kind:'hit' }>;

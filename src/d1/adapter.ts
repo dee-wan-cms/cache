@@ -3,6 +3,7 @@ import type { CacheStore } from '../core/types';
 import type { D1WritePolicy } from './profile';
 import type { D1Database, D1DatabaseSession, D1PreparedStatement, D1Result } from '@cloudflare/workers-types';
 import { boundedD1Store } from './bounded-store';
+import { finishDespiteCancel } from './request-lifetime';
 
 const fence = ['g'];
 
@@ -130,7 +131,7 @@ export function fenceD1Writes(db: D1Database, options: { store: CacheStore; gene
   const unrelatedWrites = new Set(policy.unfencedWriteTables.map((name) => name.toLowerCase()));
   if (!generation) throw new TypeError('cache generation is required');
   const statements = new WeakMap<D1PreparedStatement, { raw: D1PreparedStatement; fence: boolean }>();
-  const withWrite = async <T>(operation: () => Promise<T>): Promise<T> => {
+  const fencedWrite = async <T>(operation: () => Promise<T>): Promise<T> => {
     const token = crypto.randomUUID();
     try {
       await store.beginWrite({ fences: fence, generation, leaseMs: 600000, token });
@@ -141,6 +142,7 @@ export function fenceD1Writes(db: D1Database, options: { store: CacheStore; gene
     try { return await operation(); }
     finally { await store.endWrite({ fences: fence, token }).catch(() => undefined); }
   };
+  const withWrite = <T>(operation: () => Promise<T>): Promise<T> => finishDespiteCancel(fencedWrite(operation));
   const wrapStatement = (raw: D1PreparedStatement, sql: string): D1PreparedStatement => {
     const requiresFence = !isReadonly(sql) && needsWriteFence(sql, unrelatedWrites);
     const execute = <T>(operation: () => Promise<T>): Promise<T> => requiresFence ? withWrite(operation) : operation();

@@ -44,8 +44,8 @@ export default { async fetch(request, env) {
 } };`;
 
 it('fences raw mutations and preserves unrelated writes on real D1 and a real coordinator', async () => {
-  const bundle = await build({ stdin: { contents: source, resolveDir: resolve(__dirname, '../../src/d1'), loader: 'ts' }, bundle: true, format: 'esm', platform: 'neutral', target: 'es2022', external: ['cloudflare:workers'], write: false });
-  const worker = new Miniflare({ modules: true, script: bundle.outputFiles[0]!.text, compatibilityDate: '2026-01-01', d1Databases: ['DB'], durableObjects: { COORDINATOR: { className: 'CacheCoordinator', useSQLite: true } } });
+  const bundle = await build({ stdin: { contents: source, resolveDir: resolve(__dirname, '../../src/d1'), loader: 'ts' }, bundle: true, format: 'esm', platform: 'neutral', target: 'es2022', external: ['cloudflare:workers', 'node:async_hooks'], write: false });
+  const worker = new Miniflare({ modules: true, script: bundle.outputFiles[0]!.text, compatibilityDate: '2026-01-01', compatibilityFlags: ['nodejs_compat'], d1Databases: ['DB'], durableObjects: { COORDINATOR: { className: 'CacheCoordinator', useSQLite: true } } });
   try {
     const db = await worker.getD1Database('DB');
     await db.batch([db.prepare('CREATE TABLE catalogue (id TEXT PRIMARY KEY, name TEXT)'), db.prepare('CREATE TABLE heartbeat (id TEXT PRIMARY KEY, value TEXT)'), db.prepare('CREATE TABLE unknown_writer (id TEXT PRIMARY KEY, value TEXT)'), db.prepare("INSERT INTO catalogue VALUES ('1','before')"), db.prepare("INSERT INTO unknown_writer VALUES ('u','before')")]);

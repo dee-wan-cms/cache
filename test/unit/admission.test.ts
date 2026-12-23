@@ -62,3 +62,16 @@ it('still releases a dead holder after the clock steps back', async () => {
   expect(holder.released).toBe(true);
   expect(await waiting).toBe('admitted');
 });
+
+it('counts no silence when the clock steps back', async () => {
+  const { holder, wait } = gateHeldBy(deadHolder);
+  const waiting = wait(5_000);
+  await vi.advanceTimersByTimeAsync(500);
+  for (let count = 0; count < 15; count++) {
+    vi.setSystemTime(Date.now() - 60_000);
+    await vi.advanceTimersByTimeAsync(250);
+  }
+  expect(holder.released).toBe(false);
+  await vi.advanceTimersByTimeAsync(1_250);
+  expect(await waiting).toBe('gave up');
+});
