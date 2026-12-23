@@ -62,7 +62,7 @@ const workerOptions = (name: string, entry: string) => ({
 export async function startRig(): Promise<Rig> {
   const mf = new Miniflare({
     workers: [
-      { ...workerOptions("cache-test-a", "a/a.js"), durableObjects: { COORDINATOR: { className: "CacheCoordinator", useSQLite: true } } },
+      { ...workerOptions("cache-test-a", "a/a.js"), serviceBindings: { SELF: "cache-test-a" }, durableObjects: { COORDINATOR: { className: "CacheCoordinator", useSQLite: true } } },
       {
         ...workerOptions("cache-test-b", "b/b.js"),
         durableObjects: { COORDINATOR: { className: "CacheCoordinator", scriptName: "cache-test-a", useSQLite: true } },

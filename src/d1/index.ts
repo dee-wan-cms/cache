@@ -11,5 +11,7 @@ export { cacheRegionalResponse } from './regional-response';
 export type { RegionalResponseOptions } from './regional-response';
 export { regionalD1MetadataTtl } from './request-freshness';
 
+export { hasEarlierWaiter, holdAdmission, queueForAdmission, wakeAdmissionQueue } from './admission';
+export type { AdmissionHolder, AdmissionQueue } from './admission';
 export { D1_PRIMARY_ONLY_BINDINGS_SUPPORTED, wrapD1ReadSessionHandler, runD1SessionOperation, prismaD1SessionDatabase, sessionD1Env, runD1PrismaScope, runIsolatedD1Session, d1SessionWarmupRequest, runPrimaryD1SessionSource, d1SessionCacheHooks } from './session';
 export type { D1ReadSessionOptions } from './session';

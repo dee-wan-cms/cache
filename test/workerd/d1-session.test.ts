@@ -230,3 +230,96 @@ it('admits the next request promptly after a queued request ended without its ad
   const status = await (await rig.admission('status')).json() as { ran:string[] };
   expect(status.ran).not.toContain('detached');
 });
+
+const admissionStatus = async () => (await (await rig.admission('status')).json()) as { entered:number; ran:string[] };
+const expectAdmitted = async (path: string) => {
+  const started = Date.now();
+  const response = await rig.admission(path);
+  expect(response.status, await response.clone().text()).toBe(200);
+  expect(Date.now() - started).toBeLessThan(10_000);
+};
+const cancelHolder = async (path: string) => {
+  await rig.admission('reset');
+  const cancelled = await rig.admission(`cancel?holder=${path}&label=cancelled`);
+  expect(await cancelled.json()).toEqual({ holder:'cancelled' });
+  await rig.admission('release');
+};
+
+it('admits the next requests after the request holding the admission was cancelled', async () => {
+  await cancelHolder('hold');
+  await expectAdmitted('wait?label=next');
+  await expectAdmitted('wait?label=after');
+  expect((await admissionStatus()).ran).toEqual(['next', 'after']);
+});
+
+const giveUp = async (after: number) => (await rig.admission(`give-up?label=dead&after=${after}`)).json();
+
+it('frees a dead holder although each earlier waiter gave up within a second', async () => {
+  await cancelHolder('hold');
+  for (let count = 0; count < 4; count++) expect(await giveUp(1_000)).toEqual({ waiter:count < 3 ? 'gave up' : expect.any(String) });
+  const started = Date.now();
+  await expectAdmitted('wait?label=next');
+  expect(Date.now() - started).toBeLessThan(1_500);
+});
+
+it('serves every live waiter queued among dead ones behind a dead holder', async () => {
+  await cancelHolder('hold');
+  const waiters: Promise<unknown>[] = [];
+  for (const label of ['first', 'second', 'third']) {
+    waiters.push(giveUp(500).then((result) => expect(result).toEqual({ waiter:'gave up' })), expectAdmitted(`wait?label=${label}`));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  await Promise.all(waiters);
+  expect((await admissionStatus()).ran).toEqual(['first', 'second', 'third']);
+});
+
+it('keeps many waiters out while a slow live holder runs', async () => {
+  await rig.admission('reset');
+  const holder = rig.admission('hold?label=holder');
+  await until(admissionStatus, (value) => value.entered === 1, 'holder admitted');
+  const waiting = Array.from({ length:12 }, (_, index) => rig.admission(`wait?label=waiter-${index}`));
+  await new Promise((resolve) => setTimeout(resolve, 5_000));
+  expect((await admissionStatus()).ran).toEqual([]);
+  await rig.admission('release');
+  for (const response of await Promise.all([holder, ...waiting])) expect(response.status).toBe(200);
+  expect((await admissionStatus()).ran[0]).toBe('holder');
+});
+
+it('serves Prisma reads after a request was cancelled inside a Prisma query', async () => {
+  await rig.reset();
+  await cancelHolder('prisma');
+  await expectAdmitted('prisma?label=next');
+  await expectAdmitted('prisma?label=after');
+  expect((await admissionStatus()).ran).toEqual(['next', 'after']);
+});
+
+it('admits the next request after a response ended the request that still held the admission', async () => {
+  await rig.admission('reset');
+  expect((await rig.admission('hold-detached?label=detached')).status).toBe(200);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await rig.admission('release');
+  await expectAdmitted('wait?label=next');
+});
+
+it.each(['hold', 'hold-after-response'])('keeps waiters out while a slow live holder runs (%s)', async (path) => {
+  await rig.admission('reset');
+  const holder = rig.admission(`${path}?label=holder`);
+  await until(admissionStatus, (value) => value.entered === 1, 'holder admitted');
+  const waiting = rig.admission('wait?label=next');
+  await new Promise((resolve) => setTimeout(resolve, 8_000));
+  expect((await admissionStatus()).ran).toEqual([]);
+  await rig.admission('release');
+  expect((await waiting).status).toBe(200);
+  expect((await holder).status).toBe(200);
+  expect((await admissionStatus()).ran).toEqual(['holder', 'next']);
+});
+
+it('keeps waiters out while a live holder is silent on one long wait', async () => {
+  await rig.admission('reset');
+  const holder = rig.admission('hold-one-wait?label=holder');
+  await until(admissionStatus, (value) => value.entered === 1, 'holder admitted');
+  expect((await rig.admission('wait?label=next')).status).toBe(200);
+  const held = await holder;
+  expect(held.status, await held.clone().text()).toBe(200);
+  expect((await admissionStatus()).ran).toEqual(['holder', 'next']);
+});

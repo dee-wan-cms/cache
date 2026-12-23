@@ -214,6 +214,31 @@ it('times out queued Prisma admission without disturbing its active owner', asyn
   } finally { vi.useRealTimers(); }
 });
 
+it('fails an operation that lost its admission and keeps the next holder admitted', async () => {
+  vi.useFakeTimers();
+  try {
+    const env = sessionD1Env({ DB:mockDatabase().db, IDS:JSON.stringify({ DB:id }) }, options);
+    const ran: string[] = [];
+    let finishLost: () => void = () => undefined;
+    let finishNext: () => void = () => undefined;
+    const lost = runD1SessionOperation(env.DB, () => new Promise<void>((resolve) => { finishLost = resolve; }));
+    const refused = expect(lost).rejects.toThrow('D1 Prisma admission lost');
+    const next = runD1SessionOperation(env.DB, () => new Promise<void>((resolve) => { ran.push('next'); finishNext = resolve; }));
+    // Timers run back to back without the microtasks a live holder needs to answer, so it looks dead.
+    vi.advanceTimersByTime(4_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ran).toEqual(['next']);
+    finishLost();
+    await refused;
+    const last = runD1SessionOperation(env.DB, async () => { ran.push('last'); });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(ran).toEqual(['next']);
+    finishNext();
+    await Promise.all([next, last]);
+    expect(ran).toEqual(['next', 'last']);
+  } finally { vi.useRealTimers(); }
+});
+
 it('admits a nested operation while preserving queued request order and bookmarks', async () => {
   vi.useFakeTimers();
   try {

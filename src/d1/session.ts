@@ -4,6 +4,7 @@ import { isD1BindingName, type D1CacheProfile } from './profile';
 import type { CacheSessionHooks } from '../core/types';
 import { isReadonly } from './adapter';
 import { hasCacheBypass } from './request-freshness';
+import { hasEarlierWaiter, holdAdmission, queueForAdmission, wakeAdmissionQueue, type AdmissionHolder, type AdmissionQueue } from './admission';
 import { D1_BOOKMARK_HEADER, mergeD1Bookmarks, parseD1Bookmarks, decodeD1Bookmarks, serializeD1Bookmarks, type D1Bookmarks } from './bookmarks';
 
 type SessionContext = { input: D1Bookmarks; sessions: Map<string, D1DatabaseSession>; bookmarks: D1Bookmarks; primary: boolean; primaryIds: Set<string>; allowedIds: Set<string>; operations: Map<string, Promise<void>>; closed: boolean };
@@ -11,9 +12,8 @@ type DatabaseInfo = { id: string; db: D1Database; primary: boolean; primaryOnly:
 const storage = new AsyncLocalStorage<SessionContext | undefined>();
 const tracking = new AsyncLocalStorage<D1Bookmarks>();
 const primarySource = new AsyncLocalStorage<Set<string>>();
-type AdmissionGroup = { token: object | undefined; context: SessionContext | undefined; pending: number; tracker: D1Bookmarks; trackers: Map<D1Bookmarks, number>; primary?: Set<string>; ambiguous: boolean };
-type AdmissionWaiter = { ticket: number; wake: () => void };
-type AdmissionGate = { active?: AdmissionGroup; waiters: AdmissionWaiter[] };
+type AdmissionGroup = { token: object | undefined; context: SessionContext | undefined; holders: Set<AdmissionHolder>; tracker: D1Bookmarks; trackers: Map<D1Bookmarks, number>; primary?: Set<string>; ambiguous: boolean };
+type AdmissionGate = AdmissionQueue & { active?: AdmissionGroup };
 const admissionScope = new AsyncLocalStorage<{ group: AdmissionGroup; tracker?: D1Bookmarks }>();
 const prismaScope = new AsyncLocalStorage<object>();
 const trackerGroups = new WeakMap<D1Bookmarks, AdmissionGroup>();
@@ -66,69 +66,59 @@ function removeTracker(group: AdmissionGroup, tracker: D1Bookmarks | undefined):
 
 const ADMISSION_TIMEOUT_MS = 30_000;
 
-// Admission is claimed by the waiter's own continuation, never handed over by the releasing request.
-// workerd cancels the continuations of a request that already ended, so a slot reserved for one on its
-// behalf would stay taken forever. A woken waiter that never resumes simply never claims.
 function admissionGate(id: string): AdmissionGate {
-  let gate = queues.get(id);
-  if (!gate) {
-    gate = { waiters: [] };
-    queues.set(id, gate);
-  }
+  const existing = queues.get(id);
+  if (existing) return existing;
+  const gate: AdmissionGate = { waiters: new Set(), holders: () => gate.active?.holders ?? [] };
+  queues.set(id, gate);
   return gate;
 }
 
-function enterAdmission(group: AdmissionGroup): AdmissionGroup {
-  if (group.pending > 0) {
+type Admission = { group: AdmissionGroup; holder: AdmissionHolder };
+
+function enterAdmission(gate: AdmissionGate, id: string, group: AdmissionGroup): Admission {
+  if (group.holders.size > 0) {
     group.ambiguous = true;
     for (const tracker of group.trackers.keys()) ambiguousTrackers.add(tracker);
   }
-  group.pending++;
-  return group;
+  const holder = holdAdmission(() => releaseAdmission(gate, id, group, holder));
+  group.holders.add(holder);
+  return { group, holder };
 }
 
-function claimAdmission(gate: AdmissionGate, id: string, token: object | undefined, context: SessionContext | undefined): AdmissionGroup | undefined {
+function claimAdmission(gate: AdmissionGate, id: string, ticket: number, token: object | undefined, context: SessionContext | undefined): Admission | undefined {
   const active = gate.active;
-  if (active) return isReentrantAdmission(active, token) || (token && active.token === token) ? enterAdmission(active) : undefined;
-  const group: AdmissionGroup = { token, context, pending: 0, tracker: {}, trackers: new Map(), ambiguous: false };
+  if (active) return isReentrantAdmission(active, token) || (token && active.token === token) ? enterAdmission(gate, id, active) : undefined;
+  if (hasEarlierWaiter(gate, ticket)) return undefined;
+  const group: AdmissionGroup = { token, context, holders: new Set(), tracker: {}, trackers: new Map(), ambiguous: false };
   gate.active = group;
   admitted.set(id, group);
   trackerGroups.set(group.tracker, group);
-  return enterAdmission(group);
+  return enterAdmission(gate, id, group);
 }
 
-function releaseAdmission(gate: AdmissionGate, id: string, group: AdmissionGroup): void {
-  group.pending--;
-  if (group.pending || gate.active !== group) return;
+function releaseAdmission(gate: AdmissionGate, id: string, group: AdmissionGroup, holder: AdmissionHolder): void {
+  group.holders.delete(holder);
+  if (group.holders.size || gate.active !== group) return;
   gate.active = undefined;
   admitted.delete(id);
-  const woken = gate.waiters.splice(0).sort((left, right) => left.ticket - right.ticket);
-  for (const waiter of woken) waiter.wake();
+  wakeAdmissionQueue(gate);
 }
 
 function isReentrantAdmission(active: AdmissionGroup, token: object | undefined): boolean {
-  return active.pending > 0 && active.token === token && admissionScope.getStore()?.group === active;
+  return active.holders.size > 0 && active.token === token && admissionScope.getStore()?.group === active;
 }
 
-async function admit(info: DatabaseInfo, token: object | undefined, context: SessionContext | undefined): Promise<{ gate: AdmissionGate; group: AdmissionGroup }> {
+async function admit(info: DatabaseInfo, token: object | undefined, context: SessionContext | undefined): Promise<Admission> {
   const gate = admissionGate(info.id);
-  const immediate = claimAdmission(gate, info.id, token, context);
-  if (immediate) return { gate, group: immediate };
   const ticket = admissionTicket++;
+  const claim = () => claimAdmission(gate, info.id, ticket, token, context);
+  const immediate = claim();
+  if (immediate) return immediate;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let waiter: AdmissionWaiter | undefined;
   const expired = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('D1 Prisma admission timed out')), ADMISSION_TIMEOUT_MS); });
-  try {
-    for (;;) {
-      await Promise.race([new Promise<void>((resolve) => { waiter = { ticket, wake: resolve }; gate.waiters.push(waiter); }), expired]);
-      const group = claimAdmission(gate, info.id, token, context);
-      if (group) return { gate, group };
-    }
-  } finally {
-    clearTimeout(timer);
-    const index = waiter ? gate.waiters.indexOf(waiter) : -1;
-    if (index >= 0) gate.waiters.splice(index, 1);
-  }
+  try { return await queueForAdmission(gate, ticket, claim, expired); }
+  finally { clearTimeout(timer); }
 }
 
 export async function runD1SessionOperation<T>(
@@ -139,16 +129,18 @@ export async function runD1SessionOperation<T>(
   const current = storage.getStore();
   const context = current && !current.closed ? current : undefined;
   if (!info) return operation();
-  const { gate, group } = await admit(info, context ?? prismaScope.getStore(), context);
+  const { group, holder } = await admit(info, context ?? prismaScope.getStore(), context);
   const tracker = tracking.getStore();
   const primary = primarySource.getStore();
   if (primary && !group.primary) group.primary = primary;
   addTracker(group, tracker);
   try {
-    return await admissionScope.run({ group, tracker }, operation);
+    const value = await admissionScope.run({ group, tracker }, operation);
+    if (holder.released) throw new Error('D1 Prisma admission lost');
+    return value;
   } finally {
     removeTracker(group, tracker);
-    releaseAdmission(gate, info.id, group);
+    holder.release();
   }
 }
 

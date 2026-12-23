@@ -14,6 +14,7 @@ export interface Env {
   COORDINATOR: DurableObjectNamespace<CacheCoordinator>;
   DB: D1Database;
   OTHER: D1Database;
+  SELF: Fetcher;
   SMOKE_TOKEN?: string;
 }
 
@@ -407,7 +408,7 @@ let sessionClientCount = 0;
 let sessionCacheHits = 0;
 let sessionSourceReads = 0;
 let sessionCacheWrites = 0;
-function createSessionClient(database: D1Database, env: Env, beforeRead?: () => Promise<void>, onAdmission?: (operation: string) => void, hook = false) {
+function createSessionClient(database: D1Database, env: Env, beforeRead?: () => Promise<void>, onAdmission?: (operation: string) => void, hook = false, beforeSource?: () => Promise<void>) {
   const underlying = createDurableObjectStore(env.COORDINATOR, { name:'session-prisma-cache' });
   const store: CacheStore = { ...underlying, async write(input) { sessionCacheWrites++; return underlying.write(input); }, async read(input) {
     if (beforeRead) await beforeRead();
@@ -420,7 +421,7 @@ function createSessionClient(database: D1Database, env: Env, beforeRead?: () => 
   const prismaDatabase = prismaD1SessionDatabase(fenced);
   const instrumentStatement = (statement: D1PreparedStatement): D1PreparedStatement => new Proxy(statement, { get(target, property) {
     if (property === 'bind') return (...values: unknown[]) => instrumentStatement(target.bind(...values));
-    if (property === 'raw') return (...args: unknown[]) => { sessionSourceReads++; return Reflect.apply(target.raw, target, args); };
+    if (property === 'raw') return async (...args: unknown[]) => { sessionSourceReads++; await beforeSource?.(); return Reflect.apply(target.raw, target, args); };
     const member: unknown = Reflect.get(target, property, target);
     return typeof member === 'function' ? member.bind(target) : member;
   } });
@@ -679,7 +680,18 @@ const barrierRoute: RouteHandler = async (request, env, _ctx, url) => {
 const runRoute: RouteHandler = async (request, env, ctx) => (request.method === "POST" ? run(await request.json<RunRequest>(), env, ctx) : undefined);
 
 const admission = { entered:0, ran:[] as string[], released:false };
-const admissionHandler = wrapD1ReadSessionHandler(async (request: Request, env: Env & { SESSION_IDS: string }) => {
+const latentClients = new WeakMap<D1Database, ReturnType<typeof createSessionClient>>();
+function latentClientFor(env: Env): ReturnType<typeof createSessionClient> {
+  const existing = latentClients.get(env.DB);
+  if (existing) return existing;
+  const client = createSessionClient(env.DB, env, undefined, undefined, false, async () => {
+    admission.entered++;
+    while (!admission.released) await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+  latentClients.set(env.DB, client);
+  return client;
+}
+const admissionHandler = wrapD1ReadSessionHandler(async (request: Request, env: Env & { SESSION_IDS: string }, ctx: ExecutionContext) => {
   const url = new URL(request.url);
   const label = url.searchParams.get('label') ?? '';
   if (url.pathname === '/admission/reset') {
@@ -690,15 +702,46 @@ const admissionHandler = wrapD1ReadSessionHandler(async (request: Request, env: 
   }
   if (url.pathname === '/admission/release') { admission.released = true; return Response.json({ ok:true }); }
   if (url.pathname === '/admission/status') return Response.json({ entered:admission.entered, ran:admission.ran });
+  if (url.pathname === '/admission/cancel') {
+    const caller = new AbortController();
+    const headers = { 'x-smoke-token':env.SMOKE_TOKEN ?? '' };
+    const holder = env.SELF.fetch(`http://rig/admission/${url.searchParams.get('holder')}?label=${label}`, { signal:caller.signal, headers }).then(() => 'answered', () => 'cancelled');
+    while (!admission.entered) await new Promise((resolve) => setTimeout(resolve, 5));
+    caller.abort();
+    return Response.json({ holder:await holder });
+  }
+  if (url.pathname === '/admission/give-up') {
+    const signal = AbortSignal.timeout(Number(url.searchParams.get('after')));
+    const headers = { 'x-smoke-token':env.SMOKE_TOKEN ?? '' };
+    return Response.json({ waiter:await env.SELF.fetch(`http://rig/admission/wait?label=${label}`, { signal, headers }).then(() => 'answered', () => 'gave up') });
+  }
+  if (url.pathname === '/admission/prisma') {
+    const rows = await latentClientFor(env).user.findMany({ where:{ name:label } });
+    admission.ran.push(label);
+    return Response.json({ rows });
+  }
+  const holds = url.pathname === '/admission/hold' || url.pathname === '/admission/hold-after-response' || url.pathname === '/admission/hold-detached';
   const admitted = runD1SessionOperation(env.DB, async () => {
-    if (url.pathname === '/admission/hold') {
+    if (url.pathname === '/admission/hold-one-wait') {
       admission.entered++;
-      while (!admission.released) await new Promise((resolve) => setTimeout(resolve, 10));
+      await new Promise((resolve) => setTimeout(resolve, 6_000));
+    }
+    if (holds) {
+      admission.entered++;
+      while (!admission.released) {
+        await env.DB.prepare('SELECT 1').first();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
     }
     admission.ran.push(label);
   });
-  if (url.pathname === '/admission/detach') {
+  if (url.pathname === '/admission/hold-after-response') {
+    ctx.waitUntil(admitted);
+    return Response.json({ label });
+  }
+  if (url.pathname === '/admission/detach' || url.pathname === '/admission/hold-detached') {
     admitted.catch(() => undefined);
+    if (url.pathname === '/admission/hold-detached') while (!admission.entered) await new Promise((resolve) => setTimeout(resolve, 5));
     return Response.json({ label });
   }
   await admitted;
